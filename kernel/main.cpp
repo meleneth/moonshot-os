@@ -141,6 +141,8 @@ extern "C" void kmain() {
         mm::allocator_region_end() - mm::allocator_region_start()
     );
     arch::x86_64::init_cpu_tables();
+    arch::x86_64::enable_irq(4);
+    serial::enable_receive_interrupts();
 
     const limine_file* user_module = find_module("initial_web_response.elf");
     if (user_module == nullptr) {

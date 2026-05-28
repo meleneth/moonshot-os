@@ -35,6 +35,12 @@ bool response_available = false;
 bool response_started = false;
 bool response_finished = false;
 bool response_body_started = false;
+bool line_discarding = false;
+bool saw_carriage_return = false;
+uint32_t last_reported_input_dropped = 0;
+size_t line_size = 0;
+constexpr size_t LINE_BUFFER_SIZE = 512;
+char line_buffer[LINE_BUFFER_SIZE]{};
 
 size_t cstr_len(const char* s) {
     size_t n = 0;
@@ -112,6 +118,11 @@ void reset_response_state() {
 }
 
 bool enqueue_request_line(const char* line, uint64_t size) {
+    if (request.valid) {
+        serial::write("HTTP request queue full; dropping request line\n");
+        return false;
+    }
+
     request = Request{};
     invocation_accepted = false;
     reset_response_state();
@@ -137,79 +148,100 @@ bool enqueue_request_line(const char* line, uint64_t size) {
     return request.valid;
 }
 
-bool read_http_request_line(char* buffer, size_t capacity, size_t* out_size) {
-    size_t size = 0;
-    bool discarding = false;
+void report_serial_overflow_if_needed() {
+    const uint32_t dropped = serial::dropped_input_bytes();
+    if (dropped == last_reported_input_dropped) {
+        return;
+    }
 
-    serial::write("waiting for HTTP request line\n");
+    serial::write("serial input overflow; dropped bytes total ");
+    serial::write_hex(dropped);
+    serial::write("\n");
+    last_reported_input_dropped = dropped;
+}
 
-    for (;;) {
-        const char c = serial::read_char_blocking();
+void complete_line() {
+    if (line_discarding) {
+        serial::write("request line too long; discarded\n");
+        line_discarding = false;
+        line_size = 0;
+        return;
+    }
+    if (line_size == 0) {
+        return;
+    }
 
-        if (c == '\r' || c == '\n') {
-            if (c == '\n' && size == 0 && !discarding) {
-                continue;
-            }
-            serial::write("\n");
-            if (discarding) {
-                serial::write("request line too long; returning to HTTP accept loop\n");
-                discarding = false;
-                size = 0;
-                serial::write("waiting for HTTP request line\n");
-                continue;
-            }
-            buffer[size] = '\0';
-            *out_size = size;
-            return true;
+    line_buffer[line_size] = '\0';
+    serial::write("received HTTP request line: ");
+    serial::write(line_buffer, line_size);
+    serial::write("\n");
+
+    if (!enqueue_request_line(line_buffer, line_size)) {
+        serial::write("parse failed\n");
+        serial::write("HTTP request parse error\n");
+        line_size = 0;
+        return;
+    }
+
+    serial::write("parse succeeded; queued HTTP invocation\n");
+    line_size = 0;
+}
+
+void process_serial_byte(char c) {
+    if (saw_carriage_return) {
+        saw_carriage_return = false;
+        if (c == '\n') {
+            return;
         }
+    }
 
-        if (c == '\b' || c == 0x7f) {
-            if (!discarding && size > 0) {
-                --size;
-                serial::write("\b \b");
-            }
-            continue;
+    if (c == '\r' || c == '\n') {
+        saw_carriage_return = c == '\r';
+        complete_line();
+        return;
+    }
+
+    if (c == '\b' || c == 0x7f) {
+        if (!line_discarding && line_size > 0) {
+            --line_size;
         }
+        return;
+    }
 
-        if (!printable(c)) {
-            continue;
-        }
+    if (!printable(c)) {
+        return;
+    }
 
-        if (discarding) {
-            continue;
-        }
+    if (line_discarding) {
+        return;
+    }
 
-        if (size + 1 >= capacity) {
-            serial::write("\nrequest line too long; discarding until newline\n");
-            discarding = true;
-            size = 0;
-            continue;
-        }
+    if (line_size + 1 >= LINE_BUFFER_SIZE) {
+        serial::write("request line too long; discarding until newline\n");
+        line_discarding = true;
+        line_size = 0;
+        return;
+    }
 
-        buffer[size++] = c;
-        serial::write_char(c);
+    line_buffer[line_size++] = c;
+}
+
+void pump_serial_ingress() {
+    report_serial_overflow_if_needed();
+
+    char c = 0;
+    while (!request.valid && serial::read_received_char(&c)) {
+        process_serial_byte(c);
     }
 }
 
 void wait_for_queued_request() {
-    constexpr size_t LINE_BUFFER_SIZE = 512;
-    char line[LINE_BUFFER_SIZE]{};
-
+    serial::write("waiting for HTTP invocation\n");
     while (!request.valid) {
-        size_t line_size = 0;
-        read_http_request_line(line, sizeof(line), &line_size);
-
-        serial::write("received line: ");
-        serial::write(line, line_size);
-        serial::write("\n");
-
-        if (!enqueue_request_line(line, line_size)) {
-            serial::write("parse failed\n");
-            serial::write("HTTP request parse error\n");
-            continue;
+        pump_serial_ingress();
+        if (!request.valid) {
+            asm volatile("sti; hlt" ::: "memory");
         }
-
-        serial::write("parse succeeded; queued HTTP invocation\n");
     }
 }
 
@@ -333,6 +365,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         invocation_accepted = false;
         response_finished = true;
         response_available = false;
+        serial::write("HTTP response finished; returning to accept loop\n");
         return 0;
     }
 

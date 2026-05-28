@@ -7,6 +7,7 @@
 extern "C" void isr_page_fault();
 extern "C" void isr_general_protection();
 extern "C" void isr_int80();
+extern "C" void isr_irq4();
 
 extern "C" {
 uint64_t moonshot_user_return_rsp = 0;
@@ -24,6 +25,8 @@ constexpr uint16_t KERNEL_DATA = 0x10;
 constexpr uint16_t USER_CODE = 0x18 | 3;
 constexpr uint16_t USER_DATA = 0x20 | 3;
 constexpr uint16_t TSS_SELECTOR = 0x28;
+constexpr uint8_t PIC_VECTOR_BASE = 0x20;
+constexpr uint8_t IRQ_COM1 = 4;
 
 struct [[gnu::packed]] DescriptorTablePointer {
     uint16_t limit;
@@ -107,6 +110,32 @@ void set_idt_gate(uint8_t vector, void (*handler)(), uint8_t dpl) {
         .offset_high = static_cast<uint32_t>(offset >> 32),
         .zero = 0,
     };
+}
+
+void remap_pic() {
+    constexpr uint16_t PIC1_COMMAND = 0x20;
+    constexpr uint16_t PIC1_DATA = 0x21;
+    constexpr uint16_t PIC2_COMMAND = 0xa0;
+    constexpr uint16_t PIC2_DATA = 0xa1;
+
+    outb(PIC1_COMMAND, 0x11);
+    outb(PIC2_COMMAND, 0x11);
+    outb(PIC1_DATA, PIC_VECTOR_BASE);
+    outb(PIC2_DATA, PIC_VECTOR_BASE + 8);
+    outb(PIC1_DATA, 0x04);
+    outb(PIC2_DATA, 0x02);
+    outb(PIC1_DATA, 0x01);
+    outb(PIC2_DATA, 0x01);
+    outb(PIC1_DATA, 0xff);
+    outb(PIC2_DATA, 0xff);
+    serial::write("PIC remapped and masked\n");
+}
+
+void send_pic_eoi(uint8_t irq) {
+    if (irq >= 8) {
+        outb(0xa0, 0x20);
+    }
+    outb(0x20, 0x20);
 }
 
 void print_fault_flag(const char* name, bool set) {
@@ -193,13 +222,22 @@ void init_cpu_tables() {
     set_idt_gate(14, isr_page_fault, 0);
     set_idt_gate(13, isr_general_protection, 0);
     set_idt_gate(0x80, isr_int80, 3);
+    set_idt_gate(PIC_VECTOR_BASE + IRQ_COM1, isr_irq4, 0);
 
     const DescriptorTablePointer idtr{
         .limit = static_cast<uint16_t>(sizeof(idt) - 1),
         .base = reinterpret_cast<uint64_t>(&idt),
     };
     asm volatile("lidt %0" : : "m"(idtr) : "memory");
+    remap_pic();
     serial::write("GDT/TSS/IDT ready\n");
+}
+
+void enable_irq(uint8_t irq) {
+    const uint16_t port = irq < 8 ? 0x21 : 0xa1;
+    const uint8_t line = irq < 8 ? irq : static_cast<uint8_t>(irq - 8);
+    const uint8_t mask = arch::x86_64::inb(port);
+    arch::x86_64::outb(port, static_cast<uint8_t>(mask & ~(1u << line)));
 }
 
 uint64_t enter_user(void (*entry)(), uint64_t stack_top, uint64_t arg0) {
@@ -258,6 +296,12 @@ uint64_t enter_user(void (*entry)(), uint64_t stack_top, uint64_t arg0) {
 namespace arch::x86_64 {
 
 extern "C" void interrupt_dispatch(InterruptFrame* frame) {
+    if (frame->vector == PIC_VECTOR_BASE + IRQ_COM1) {
+        serial::handle_receive_interrupt();
+        send_pic_eoi(IRQ_COM1);
+        return;
+    }
+
     if (frame->vector == 0x80) {
         if (frame->rax == moonshot::ABI_SERIAL_WRITE) {
             if (!mm::user_range_readable(frame->rdi, frame->rsi)) {
@@ -317,6 +361,7 @@ extern "C" void isr_common();
 extern "C" void isr_page_fault();
 extern "C" void isr_general_protection();
 extern "C" void isr_int80();
+extern "C" void isr_irq4();
 
 asm(
 ".global isr_common\n"
@@ -373,5 +418,10 @@ asm(
 "isr_int80:\n"
 "    pushq $0\n"
 "    pushq $128\n"
+"    jmp isr_common\n"
+".global isr_irq4\n"
+"isr_irq4:\n"
+"    pushq $0\n"
+"    pushq $36\n"
 "    jmp isr_common\n"
 );
