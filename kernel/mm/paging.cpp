@@ -113,6 +113,27 @@ void clear_user_for_page(uint64_t virt) {
     pte &= ~USER;
 }
 
+void clear_writable_for_page(uint64_t virt) {
+    const mm::PhysAddr pml4_phys = arch::x86_64::read_cr3() & ENTRY_ADDR_MASK;
+    auto* pml4 = table_from_phys(pml4_phys);
+
+    uint64_t entry = pml4[table_index(virt, 39)];
+    if ((entry & PRESENT) == 0 || (entry & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pdpt = table_from_phys(entry_phys(entry));
+    entry = pdpt[table_index(virt, 30)];
+    if ((entry & PRESENT) == 0 || (entry & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pd = table_from_phys(entry_phys(entry));
+    entry = pd[table_index(virt, 21)];
+    if ((entry & PRESENT) == 0 || (entry & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pt = table_from_phys(entry_phys(entry));
+    uint64_t& pte = pt[table_index(virt, 12)];
+    if ((pte & PRESENT) == 0) return;
+    pte &= ~WRITABLE;
+}
+
 } // namespace
 
 namespace mm {
@@ -171,6 +192,19 @@ void mark_supervisor_only(VirtAddr virt, uint64_t bytes) {
     }
 }
 
+void mark_readonly(VirtAddr virt, uint64_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+
+    const VirtAddr start = align_down(virt);
+    const VirtAddr end = align_up(virt + bytes);
+    for (VirtAddr page = start; page < end; page += PAGE_SIZE) {
+        clear_writable_for_page(page);
+        arch::x86_64::invlpg(reinterpret_cast<void*>(page));
+    }
+}
+
 bool user_range_readable(VirtAddr virt, uint64_t bytes) {
     if (!canonical_user(virt, bytes)) {
         return false;
@@ -183,6 +217,25 @@ bool user_range_readable(VirtAddr virt, uint64_t bytes) {
     const VirtAddr end = align_up(virt + bytes);
     for (VirtAddr page = start; page < end; page += PAGE_SIZE) {
         if (lookup_page_entry(page) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool user_range_writable(VirtAddr virt, uint64_t bytes) {
+    if (!canonical_user(virt, bytes)) {
+        return false;
+    }
+    if (bytes == 0) {
+        return true;
+    }
+
+    const VirtAddr start = align_down(virt);
+    const VirtAddr end = align_up(virt + bytes);
+    for (VirtAddr page = start; page < end; page += PAGE_SIZE) {
+        const uint64_t entry = lookup_page_entry(page);
+        if (entry == 0 || (entry & WRITABLE) == 0) {
             return false;
         }
     }

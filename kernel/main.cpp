@@ -1,7 +1,9 @@
 #include "elf64.hpp"
 #include "arch/x86_64.hpp"
+#include "http.hpp"
 #include "mm/paging.hpp"
 #include "mm/physical_allocator.hpp"
+#include "moonshot_abi.hpp"
 #include "panic.hpp"
 #include "serial.hpp"
 
@@ -65,7 +67,9 @@ bool cstr_contains(const char* haystack, const char* needle) {
     return false;
 }
 
-const limine_file* find_hello_module() {
+constexpr uint64_t USER_HTTP_START_FRAME = 0x0000000070000000ULL;
+
+const limine_file* find_module(const char* name) {
     auto* response = module_request.response;
     if (response == nullptr) {
         serial::write("Limine module response unavailable\n");
@@ -92,12 +96,23 @@ const limine_file* find_hello_module() {
         serial::write_hex(module->size);
         serial::write("\n");
 
-        if (cstr_contains(module->path, "hello.elf") || cstr_contains(module->string, "hello.elf")) {
+        if (cstr_contains(module->path, name) || cstr_contains(module->string, name)) {
             return module;
         }
     }
 
     return nullptr;
+}
+
+moonshot::ServiceStart* map_service_start_frame() {
+    mm::map_range(USER_HTTP_START_FRAME, sizeof(moonshot::ServiceStart), mm::PageFlags::user_data());
+
+    auto* start = reinterpret_cast<moonshot::ServiceStart*>(USER_HTTP_START_FRAME);
+    start->abi_version = moonshot::ABI_VERSION;
+    start->http_service = moonshot::CAP_HTTP_SERVICE;
+    start->log = moonshot::CAP_LOG;
+    serial::write("mapped ServiceStart with HTTP service capability\n");
+    return start;
 }
 
 }
@@ -127,24 +142,38 @@ extern "C" void kmain() {
     );
     arch::x86_64::init_cpu_tables();
 
-    const limine_file* hello_module = find_hello_module();
-    if (hello_module == nullptr) {
-        panic("Limine hello.elf module unavailable");
+    const limine_file* user_module = find_module("initial_web_response.elf");
+    bool http_handler = true;
+    if (user_module == nullptr) {
+        serial::write("initial_web_response.elf unavailable, falling back to hello.elf\n");
+        user_module = find_module("hello.elf");
+        http_handler = false;
+    }
+    if (user_module == nullptr) {
+        panic("Limine userspace module unavailable");
     }
 
-    const void* hello_image = hello_module->address;
-    const size_t hello_size = static_cast<size_t>(hello_module->size);
+    const void* user_image = user_module->address;
+    const size_t user_size = static_cast<size_t>(user_module->size);
 
-    serial::write("using Limine module hello.elf at ");
-    serial::write_hex(reinterpret_cast<uint64_t>(hello_image));
+    serial::write("using Limine userspace module ");
+    serial::write(user_module->path != nullptr ? user_module->path : "(null)");
+    serial::write(" at ");
+    serial::write_hex(reinterpret_cast<uint64_t>(user_image));
     serial::write(" size ");
-    serial::write_hex(hello_size);
+    serial::write_hex(user_size);
     serial::write("\n");
 
-    auto entry = elf64::load_executable(hello_image, hello_size);
+    auto entry = elf64::load_executable(user_image, user_size);
     auto stack_top = elf64::map_user_stack();
+    uint64_t user_arg0 = 0;
 
-    serial::write("hello user stack top ");
+    if (http_handler) {
+        http::init_synthetic_request();
+        user_arg0 = reinterpret_cast<uint64_t>(map_service_start_frame());
+    }
+
+    serial::write("user stack top ");
     serial::write_hex(stack_top);
     serial::write("\n");
 
@@ -152,7 +181,7 @@ extern "C" void kmain() {
     serial::write_hex(reinterpret_cast<uint64_t>(entry));
     serial::write("\n");
 
-    jump_to_user(entry, stack_top);
+    jump_to_user(entry, stack_top, user_arg0);
 
     serial::write("kernel reached end of bringup path\n");
 

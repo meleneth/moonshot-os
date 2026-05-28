@@ -7,6 +7,30 @@ namespace moonshot {
 
 constexpr uint64_t ABI_SERIAL_WRITE = 1;
 constexpr uint64_t ABI_EXIT = 2;
+constexpr uint64_t ABI_CAP_INVOKE = 3;
+
+using Capability = uint64_t;
+
+constexpr uint64_t ABI_VERSION = 1;
+constexpr uint64_t OK = 0;
+constexpr uint64_t ERR_INVALID = UINT64_MAX - 1;
+constexpr uint64_t ERR_NO_MORE = UINT64_MAX - 2;
+
+constexpr Capability CAP_HTTP_SERVICE = 1;
+constexpr Capability CAP_HTTP_RESPONSE = 2;
+constexpr Capability CAP_LOG = 3;
+
+enum class HttpServiceOp : uint64_t {
+    Accept = 1,
+};
+
+enum class HttpResponseOp : uint64_t {
+    SetStatus = 1,
+    AddHeader = 2,
+    Write = 3,
+    Finish = 4,
+    Writev = 5,
+};
 
 struct ByteSpan {
     const uint8_t* data;
@@ -20,5 +44,47 @@ struct ByteSpan {
         return {data, size};
     }
 };
+
+struct HttpRequestView {
+    ByteSpan method;
+    ByteSpan scheme;
+    ByteSpan host;
+    ByteSpan path;
+    ByteSpan query;
+};
+
+struct ServiceStart {
+    uint64_t abi_version;
+    Capability http_service;
+    Capability log;
+};
+
+struct HttpInvocation {
+    uint64_t abi_version;
+    HttpRequestView request;
+    Capability response;
+};
+
+struct HeaderArgs {
+    ByteSpan name;
+    ByteSpan value;
+};
+
+// int $0x80 ABI register convention:
+// rax: ABI number
+// rdi: capability handle for ABI_CAP_INVOKE, or arg0 for legacy calls
+// rsi: selector/op for ABI_CAP_INVOKE, or arg1 for legacy calls
+// rdx: arg0
+// rcx: arg1
+// r8:  arg2
+// rax: return value
+//
+// HTTP service Accept uses rdx=pointer to HttpInvocation.
+// HTTP invocation request data is borrowed immutable memory described by HttpRequestView.
+// HTTP response SetStatus uses rdx=status.
+// AddHeader uses rdx=pointer to HeaderArgs.
+// Write uses rdx=bytes, rcx=byte count.
+// Writev uses rdx=pointer to ByteSpan array, rcx=span count.
+// Finish takes no extra arguments.
 
 } // namespace moonshot

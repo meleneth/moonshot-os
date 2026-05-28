@@ -1,4 +1,5 @@
 #include "arch/x86_64.hpp"
+#include "http.hpp"
 #include "mm/paging.hpp"
 #include "moonshot_abi.hpp"
 #include "serial.hpp"
@@ -194,10 +195,11 @@ void init_cpu_tables() {
     serial::write("GDT/TSS/IDT ready\n");
 }
 
-[[noreturn]] void enter_user(void (*entry)(), uint64_t stack_top) {
+[[noreturn]] void enter_user(void (*entry)(), uint64_t stack_top, uint64_t arg0) {
     serial::write("entering ring 3\n");
     asm volatile(
         "cli\n"
+        "movq %[arg0], %%rdi\n"
         "mov %w[uds], %%ax\n"
         "mov %%ax, %%ds\n"
         "mov %%ax, %%es\n"
@@ -214,8 +216,9 @@ void init_cpu_tables() {
         : [uds] "r"(static_cast<uint64_t>(USER_DATA)),
           [ucs] "r"(static_cast<uint64_t>(USER_CODE)),
           [rsp] "r"(stack_top),
-          [rip] "r"(reinterpret_cast<uint64_t>(entry))
-        : "rax", "memory"
+          [rip] "r"(reinterpret_cast<uint64_t>(entry)),
+          [arg0] "r"(arg0)
+        : "rax", "rdi", "memory"
     );
     __builtin_unreachable();
 }
@@ -243,10 +246,14 @@ extern "C" void interrupt_dispatch(InterruptFrame* frame) {
             return;
         }
         if (frame->rax == moonshot::ABI_EXIT) {
-            serial::write("hello.elf exited via ABI with code ");
+            serial::write("userspace exited via ABI with code ");
             serial::write_hex(frame->rdi);
             serial::write("\n");
             halt_forever();
+        }
+        if (frame->rax == moonshot::ABI_CAP_INVOKE) {
+            frame->rax = http::cap_invoke(frame->rdi, frame->rsi, frame->rdx, frame->rcx, frame->r8);
+            return;
         }
         serial::write("unknown userspace ABI call ");
         serial::write_hex(frame->rax);

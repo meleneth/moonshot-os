@@ -41,19 +41,23 @@ check-limine:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/hello.elf: user/hello.cpp user/user_linker.ld shared/moonshot_abi.hpp | $(BUILD)
+$(BUILD)/hello.elf: user/hello.cpp user/moonshot_runtime.hpp user/user_linker.ld shared/moonshot_abi.hpp | $(BUILD)
 	$(CXX) $(USER_CXXFLAGS) -Ishared -T user/user_linker.ld -o $@ user/hello.cpp
+
+$(BUILD)/initial_web_response.elf: user/initial_web_response.cpp user/moonshot_runtime.hpp user/user_linker.ld shared/moonshot_abi.hpp | $(BUILD)
+	$(CXX) $(USER_CXXFLAGS) -Ishared -T user/user_linker.ld -o $@ user/initial_web_response.cpp
 
 $(BUILD)/kernel.elf: $(KERNEL_SRCS) kernel/linker.ld kernel/limine.h shared/moonshot_abi.hpp | $(BUILD)
 	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -Ishared -T kernel/linker.ld -o $@ $(KERNEL_SRCS)
 
-$(ISO): check-limine $(BUILD)/kernel.elf $(BUILD)/hello.elf limine.conf
+$(ISO): check-limine $(BUILD)/kernel.elf $(BUILD)/hello.elf $(BUILD)/initial_web_response.elf limine.conf
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine
 	mkdir -p $(ISO_ROOT)/EFI/BOOT
 
 	cp $(BUILD)/kernel.elf $(ISO_ROOT)/boot/kernel.elf
 	cp $(BUILD)/hello.elf $(ISO_ROOT)/boot/hello.elf
+	cp $(BUILD)/initial_web_response.elf $(ISO_ROOT)/boot/initial_web_response.elf
 	cp limine.conf $(ISO_ROOT)/boot/limine/limine.conf
 
 	cp $(LIMINE)/limine-bios.sys $(ISO_ROOT)/boot/limine/
