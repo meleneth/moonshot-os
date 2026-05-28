@@ -49,6 +49,9 @@ void* memcpy_local(void* dest, const void* src, size_t n) {
 }
 }
 
+alignas(4096) static uint8_t hello_load_area[64 * 1024];
+constexpr uint64_t USER_BASE = 0x0000000040000000;
+
 namespace elf64 {
 EntryPoint load_executable(const void* image, size_t size) {
     if (size < sizeof(Elf64_Ehdr)) panic("ELF image too small");
@@ -74,14 +77,60 @@ EntryPoint load_executable(const void* image, size_t size) {
         serial::write_hex(phdr->p_vaddr);
         serial::write("\n");
 
-        auto* dest = reinterpret_cast<void*>(phdr->p_vaddr);
+        if (phdr->p_vaddr < USER_BASE) {
+            panic("ELF segment below user base");
+        }
+
+        auto offset = phdr->p_vaddr - USER_BASE;
+        if (offset + phdr->p_memsz > sizeof(hello_load_area)) {
+            panic("ELF segment does not fit load area");
+        }
+
+        auto* dest = hello_load_area + offset;
         memcpy_local(dest, bytes + phdr->p_offset, static_cast<size_t>(phdr->p_filesz));
+
+        auto* dest_bytes = reinterpret_cast<const uint8_t*>(dest);
+
+        serial::write("dst bytes ");
+        for (int i = 0; i < 8; ++i) {
+            serial::write_hex(dest_bytes[i]);
+            serial::write(" ");
+        }
+        serial::write("\n");
         if (phdr->p_memsz > phdr->p_filesz) {
             memset_local(reinterpret_cast<unsigned char*>(dest) + phdr->p_filesz, 0,
                          static_cast<size_t>(phdr->p_memsz - phdr->p_filesz));
         }
+        serial::write("segment offset ");
+        serial::write_hex(phdr->p_offset);
+        serial::write(" filesz ");
+        serial::write_hex(phdr->p_filesz);
+        serial::write(" memsz ");
+        serial::write_hex(phdr->p_memsz);
+        serial::write(" vaddr ");
+        serial::write_hex(phdr->p_vaddr);
+        serial::write("\n");
+        
+        const auto* image_bytes = reinterpret_cast<const uint8_t*>(image);
+        const uint8_t* src = image_bytes + phdr->p_offset;
+        serial::write("src bytes ");
+        for (int i = 0; i < 8; ++i) {
+            serial::write_hex(src[i]);
+            serial::write(" ");
+        }
+        serial::write("\n");
+
     }
 
-    return reinterpret_cast<EntryPoint>(ehdr->e_entry);
-}
+    if (ehdr->e_entry < USER_BASE) {
+        panic("ELF entry below user base");
+    }
+
+    auto entry_offset = ehdr->e_entry - USER_BASE;
+    if (entry_offset >= sizeof(hello_load_area)) {
+        panic("ELF entry outside load area");
+    }
+
+    return reinterpret_cast<EntryPoint>(hello_load_area + entry_offset);
+    }
 }

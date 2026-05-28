@@ -42,6 +42,13 @@ void write(const char* s) {
     }
 }
 
+void write(const char* s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '\n') write_char('\r');
+        write_char(s[i]);
+    }
+}
+
 void write_hex(unsigned long long v) {
     constexpr char digits[] = "0123456789abcdef";
     write("0x");

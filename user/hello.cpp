@@ -1,7 +1,9 @@
-extern "C" void _start() {
-    // No syscalls yet. This is just proof the kernel loaded and jumped here.
-    volatile unsigned long long proof = 0xfeedfacecafebeefULL;
-    (void)proof;
+#include "moonshot_abi.hpp"
+
+extern "C" void _start(moonshot::Start* start) {
+    const char msg[] = "hello from hello.elf\n";
+    start->write(start->serial(), moonshot::ByteSpan::from(msg, sizeof(msg) - 1));
+
     for (;;) {
         asm volatile ("hlt");
     }

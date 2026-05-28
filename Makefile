@@ -7,12 +7,14 @@ ISO := $(BUILD)/moonshot.iso
 CXX := g++
 
 KERNEL_SRCS := $(wildcard kernel/*.cpp)
+EMBEDDED_HELLO := $(BUILD)/hello_elf.o
 
 KERNEL_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
 	-fno-stack-protector -fno-pie -no-pie \
 	-mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
 	-Wall -Wextra -O2 -g \
-	-nostdlib -static
+	-nostdlib -static \
+	-DMOONSHOT_KERNEL_ABI
 
 USER_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
 	-fno-stack-protector -fno-pie -no-pie \
@@ -34,19 +36,21 @@ check-limine:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/kernel.elf: $(KERNEL_SRCS) kernel/linker.ld kernel/limine.h | $(BUILD)
-	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -T kernel/linker.ld -o $@ $(KERNEL_SRCS)
+$(BUILD)/hello.elf: user/hello.cpp user/user_linker.ld shared/moonshot_abi.hpp | $(BUILD)
+	$(CXX) $(USER_CXXFLAGS) -Ishared -T user/user_linker.ld -o $@ user/hello.cpp
 
-$(BUILD)/hello.elf: user/hello.cpp user/user_linker.ld | $(BUILD)
-	$(CXX) $(USER_CXXFLAGS) -T user/user_linker.ld -o $@ user/hello.cpp
+$(EMBEDDED_HELLO): $(BUILD)/hello.elf | $(BUILD)
+	objcopy -I binary -O elf64-x86-64 -B i386:x86-64 $< $@
 
-$(ISO): check-limine $(BUILD)/kernel.elf $(BUILD)/hello.elf limine.conf
+$(BUILD)/kernel.elf: $(KERNEL_SRCS) kernel/linker.ld kernel/limine.h shared/moonshot_abi.hpp $(EMBEDDED_HELLO) | $(BUILD)
+	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -Ishared -T kernel/linker.ld -o $@ $(KERNEL_SRCS) $(EMBEDDED_HELLO)
+
+$(ISO): check-limine $(BUILD)/kernel.elf limine.conf
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine
 	mkdir -p $(ISO_ROOT)/EFI/BOOT
 
 	cp $(BUILD)/kernel.elf $(ISO_ROOT)/boot/kernel.elf
-	cp $(BUILD)/hello.elf $(ISO_ROOT)/boot/hello.elf
 	cp limine.conf $(ISO_ROOT)/boot/limine/limine.conf
 
 	cp $(LIMINE)/limine-bios.sys $(ISO_ROOT)/boot/limine/
@@ -76,6 +80,10 @@ run: $(ISO)
 		-serial stdio \
 		-no-reboot \
 		-no-shutdown \
+		-d int  \
+		-d cpu_reset \
+		-d guest_errors \
+		-D qemu.log \
 		-m 512M
 
 run-uefi: $(ISO)
