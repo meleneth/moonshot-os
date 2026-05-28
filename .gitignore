@@ -1,0 +1,10 @@
+build/
+iso_root/boot/kernel.elf
+iso_root/boot/hello.elf
+iso_root/boot/limine/limine.conf
+iso_root/boot/limine/*.bin
+iso_root/boot/limine/*.sys
+iso_root/EFI/BOOT/*.EFI
+third_party/limine/*
+!third_party/limine/.gitkeep
+kernel/limine.h

@@ -1,0 +1,92 @@
+LIMINE := third_party/limine
+
+BUILD := build
+ISO_ROOT := $(BUILD)/iso_root
+ISO := $(BUILD)/moonshot.iso
+
+CXX := g++
+
+KERNEL_SRCS := $(wildcard kernel/*.cpp)
+
+KERNEL_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
+	-fno-stack-protector -fno-pie -no-pie \
+	-mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
+	-Wall -Wextra -O2 -g \
+	-nostdlib -static
+
+USER_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
+	-fno-stack-protector -fno-pie -no-pie \
+	-mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
+	-Wall -Wextra -O2 -g \
+	-nostdlib -static
+
+.PHONY: all run run-uefi clean check-limine
+
+all: $(ISO)
+
+check-limine:
+	@test -x "$(LIMINE)/limine" || (echo "Missing $(LIMINE)/limine"; exit 1)
+	@test -f "$(LIMINE)/limine-bios.sys" || (echo "Missing $(LIMINE)/limine-bios.sys"; exit 1)
+	@test -f "$(LIMINE)/limine-bios-cd.bin" || (echo "Missing $(LIMINE)/limine-bios-cd.bin"; exit 1)
+	@test -f "$(LIMINE)/limine-uefi-cd.bin" || (echo "Missing $(LIMINE)/limine-uefi-cd.bin"; exit 1)
+	@test -f "$(LIMINE)/BOOTX64.EFI" || (echo "Missing $(LIMINE)/BOOTX64.EFI"; exit 1)
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/kernel.elf: $(KERNEL_SRCS) kernel/linker.ld kernel/limine.h | $(BUILD)
+	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -T kernel/linker.ld -o $@ $(KERNEL_SRCS)
+
+$(BUILD)/hello.elf: user/hello.cpp user/user_linker.ld | $(BUILD)
+	$(CXX) $(USER_CXXFLAGS) -T user/user_linker.ld -o $@ user/hello.cpp
+
+$(ISO): check-limine $(BUILD)/kernel.elf $(BUILD)/hello.elf limine.conf
+	rm -rf $(ISO_ROOT)
+	mkdir -p $(ISO_ROOT)/boot/limine
+	mkdir -p $(ISO_ROOT)/EFI/BOOT
+
+	cp $(BUILD)/kernel.elf $(ISO_ROOT)/boot/kernel.elf
+	cp $(BUILD)/hello.elf $(ISO_ROOT)/boot/hello.elf
+	cp limine.conf $(ISO_ROOT)/boot/limine/limine.conf
+
+	cp $(LIMINE)/limine-bios.sys $(ISO_ROOT)/boot/limine/
+	cp $(LIMINE)/limine-bios-cd.bin $(ISO_ROOT)/boot/limine/
+	cp $(LIMINE)/limine-uefi-cd.bin $(ISO_ROOT)/boot/limine/
+	cp $(LIMINE)/BOOTX64.EFI $(ISO_ROOT)/EFI/BOOT/BOOTX64.EFI
+
+	xorriso -as mkisofs \
+		-R -r -J \
+		-b boot/limine/limine-bios-cd.bin \
+		-no-emul-boot \
+		-boot-load-size 4 \
+		-boot-info-table \
+		--efi-boot boot/limine/limine-uefi-cd.bin \
+		-efi-boot-part \
+		--efi-boot-image \
+		--protective-msdos-label \
+		$(ISO_ROOT) \
+		-o $(ISO)
+
+	$(LIMINE)/limine bios-install $(ISO)
+
+run: $(ISO)
+	qemu-system-x86_64 \
+		-M q35 \
+		-cdrom $(ISO) \
+		-serial stdio \
+		-no-reboot \
+		-no-shutdown \
+		-m 512M
+
+run-uefi: $(ISO)
+	qemu-system-x86_64 \
+		-M q35 \
+		-bios /usr/share/OVMF/OVMF_CODE.fd \
+		-cdrom $(ISO) \
+		-serial stdio \
+		-no-reboot \
+		-no-shutdown \
+		-m 512M
+
+clean:
+	rm -rf $(BUILD)
