@@ -11,6 +11,7 @@ constexpr uint64_t PAGE_MASK = PAGE_SIZE - 1;
 constexpr uint64_t ENTRY_ADDR_MASK = 0x000ffffffffff000ULL;
 constexpr uint64_t PRESENT = 1ULL << 0;
 constexpr uint64_t WRITABLE = 1ULL << 1;
+constexpr uint64_t USER = 1ULL << 2;
 constexpr uint64_t PAGE_SIZE_ENTRY = 1ULL << 7;
 
 uint64_t align_down(uint64_t value) {
@@ -33,23 +34,83 @@ mm::PhysAddr entry_phys(uint64_t entry) {
     return entry & ENTRY_ADDR_MASK;
 }
 
-uint64_t make_table_entry(mm::PhysAddr phys) {
-    return (phys & ENTRY_ADDR_MASK) | PRESENT | WRITABLE;
+uint64_t make_table_entry(mm::PhysAddr phys, bool user) {
+    return (phys & ENTRY_ADDR_MASK) | PRESENT | WRITABLE | (user ? USER : 0);
 }
 
-uint64_t* ensure_child_table(uint64_t* table, uint16_t index) {
+uint64_t* ensure_child_table(uint64_t* table, uint16_t index, bool user) {
     uint64_t& entry = table[index];
     if ((entry & PRESENT) != 0) {
         if ((entry & PAGE_SIZE_ENTRY) != 0) {
             panic("large page blocks mapping");
+        }
+        if (user) {
+            entry |= USER;
         }
         return table_from_phys(entry_phys(entry));
     }
 
     const auto child = mm::alloc_page();
     mm::zero_page(child);
-    entry = make_table_entry(child);
+    entry = make_table_entry(child, user);
     return table_from_phys(child);
+}
+
+bool canonical_user(uint64_t virt, uint64_t bytes) {
+    constexpr uint64_t USER_TOP = 0x0000800000000000ULL;
+    if (bytes == 0) return true;
+    if (virt >= USER_TOP) return false;
+    if (bytes - 1 > UINT64_MAX - virt) return false;
+    return virt + bytes <= USER_TOP;
+}
+
+uint64_t lookup_page_entry(uint64_t virt) {
+    const mm::PhysAddr pml4_phys = arch::x86_64::read_cr3() & ENTRY_ADDR_MASK;
+    auto* pml4 = table_from_phys(pml4_phys);
+
+    uint64_t entry = pml4[table_index(virt, 39)];
+    if ((entry & PRESENT) == 0 || (entry & USER) == 0) return 0;
+
+    auto* pdpt = table_from_phys(entry_phys(entry));
+    entry = pdpt[table_index(virt, 30)];
+    if ((entry & PRESENT) == 0 || (entry & USER) == 0 || (entry & PAGE_SIZE_ENTRY) != 0) return 0;
+
+    auto* pd = table_from_phys(entry_phys(entry));
+    entry = pd[table_index(virt, 21)];
+    if ((entry & PRESENT) == 0 || (entry & USER) == 0 || (entry & PAGE_SIZE_ENTRY) != 0) return 0;
+
+    auto* pt = table_from_phys(entry_phys(entry));
+    entry = pt[table_index(virt, 12)];
+    if ((entry & PRESENT) == 0 || (entry & USER) == 0) return 0;
+
+    return entry;
+}
+
+void clear_user_for_page(uint64_t virt) {
+    const mm::PhysAddr pml4_phys = arch::x86_64::read_cr3() & ENTRY_ADDR_MASK;
+    auto* pml4 = table_from_phys(pml4_phys);
+
+    uint64_t& pml4e = pml4[table_index(virt, 39)];
+    if ((pml4e & PRESENT) == 0) return;
+    pml4e &= ~USER;
+    if ((pml4e & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pdpt = table_from_phys(entry_phys(pml4e));
+    uint64_t& pdpte = pdpt[table_index(virt, 30)];
+    if ((pdpte & PRESENT) == 0) return;
+    pdpte &= ~USER;
+    if ((pdpte & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pd = table_from_phys(entry_phys(pdpte));
+    uint64_t& pde = pd[table_index(virt, 21)];
+    if ((pde & PRESENT) == 0) return;
+    pde &= ~USER;
+    if ((pde & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pt = table_from_phys(entry_phys(pde));
+    uint64_t& pte = pt[table_index(virt, 12)];
+    if ((pte & PRESENT) == 0) return;
+    pte &= ~USER;
 }
 
 } // namespace
@@ -63,9 +124,10 @@ void map_page(VirtAddr virt, PhysAddr phys, PageFlags flags) {
 
     const PhysAddr pml4_phys = arch::x86_64::read_cr3() & ENTRY_ADDR_MASK;
     auto* pml4 = table_from_phys(pml4_phys);
-    auto* pdpt = ensure_child_table(pml4, table_index(virt, 39));
-    auto* pd = ensure_child_table(pdpt, table_index(virt, 30));
-    auto* pt = ensure_child_table(pd, table_index(virt, 21));
+    const bool user = (flags.bits & USER) != 0;
+    auto* pdpt = ensure_child_table(pml4, table_index(virt, 39), user);
+    auto* pd = ensure_child_table(pdpt, table_index(virt, 30), user);
+    auto* pt = ensure_child_table(pd, table_index(virt, 21), user);
 
     const auto index = table_index(virt, 12);
     if ((pt[index] & PRESENT) != 0) {
@@ -94,6 +156,37 @@ void map_range(VirtAddr virt, uint64_t bytes, PageFlags flags) {
         zero_page(phys);
         map_page(page, phys, flags);
     }
+}
+
+void mark_supervisor_only(VirtAddr virt, uint64_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+
+    const VirtAddr start = align_down(virt);
+    const VirtAddr end = align_up(virt + bytes);
+    for (VirtAddr page = start; page < end; page += PAGE_SIZE) {
+        clear_user_for_page(page);
+        arch::x86_64::invlpg(reinterpret_cast<void*>(page));
+    }
+}
+
+bool user_range_readable(VirtAddr virt, uint64_t bytes) {
+    if (!canonical_user(virt, bytes)) {
+        return false;
+    }
+    if (bytes == 0) {
+        return true;
+    }
+
+    const VirtAddr start = align_down(virt);
+    const VirtAddr end = align_up(virt + bytes);
+    for (VirtAddr page = start; page < end; page += PAGE_SIZE) {
+        if (lookup_page_entry(page) == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace mm

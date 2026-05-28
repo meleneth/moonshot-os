@@ -21,6 +21,10 @@ USER_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
 	-Wall -Wextra -O2 -g \
 	-nostdlib -static
 
+ifeq ($(MOONSHOT_TEST_BAD_KERNEL_ACCESS),1)
+USER_CXXFLAGS += -DMOONSHOT_TEST_BAD_KERNEL_ACCESS
+endif
+
 .PHONY: all iso run run-uefi clean check-limine
 
 all: $(ISO)

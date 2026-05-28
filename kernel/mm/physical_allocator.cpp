@@ -13,6 +13,7 @@ uint64_t align_up(uint64_t value, uint64_t alignment) {
 }
 
 struct BumpAllocator {
+    uint64_t start = 0;
     uint64_t next = 0;
     uint64_t end = 0;
     uint64_t hhdm_offset = 0;
@@ -58,6 +59,7 @@ void init_physical_allocator(const limine_memmap_response* memmap, uint64_t hhdm
             continue;
         }
 
+        allocator.start = start;
         allocator.next = start;
         allocator.end = end & ~(PAGE_SIZE - 1);
 
@@ -85,6 +87,18 @@ PhysAddr alloc_page() {
     serial::write("\n");
 
     return page;
+}
+
+PhysAddr allocator_region_start() {
+    return allocator.start;
+}
+
+PhysAddr allocator_region_end() {
+    return allocator.end;
+}
+
+uint64_t hhdm_offset() {
+    return allocator.hhdm_offset;
 }
 
 void* phys_to_virt(PhysAddr phys) {

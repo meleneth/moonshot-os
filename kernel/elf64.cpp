@@ -50,20 +50,16 @@ void* memcpy_local(void* dest, const void* src, size_t n) {
 }
 }
 
-alignas(4096)
-__attribute__((section(".userstack")))
-static uint8_t hello_stack[16 * 1024];
-
 constexpr uint64_t USER_BASE = 0x0000000040000000;
+constexpr uint64_t USER_STACK_TOP = 0x0000000080000000;
+constexpr uint64_t USER_STACK_SIZE = 16 * 1024;
 
 namespace elf64 {
 
-uint8_t* hello_stack_base() {
-    return hello_stack;
-}
-
-uint8_t* hello_stack_top() {
-    return hello_stack + sizeof(hello_stack);
+uint64_t map_user_stack() {
+    const uint64_t stack_base = USER_STACK_TOP - USER_STACK_SIZE;
+    mm::map_range(stack_base, USER_STACK_SIZE, mm::PageFlags::user_data());
+    return USER_STACK_TOP;
 }
 
 
@@ -96,7 +92,7 @@ EntryPoint load_executable(const void* image, size_t size) {
             panic("ELF segment below user base");
         }
 
-        mm::map_range(phdr->p_vaddr, phdr->p_memsz, mm::PageFlags::kernel_data());
+        mm::map_range(phdr->p_vaddr, phdr->p_memsz, mm::PageFlags::user_data());
 
         auto* dest = reinterpret_cast<void*>(phdr->p_vaddr);
         memcpy_local(dest, bytes + phdr->p_offset, static_cast<size_t>(phdr->p_filesz));

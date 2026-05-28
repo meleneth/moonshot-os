@@ -1,10 +1,128 @@
 #include "arch/x86_64.hpp"
+#include "mm/paging.hpp"
+#include "moonshot_abi.hpp"
+#include "serial.hpp"
+
+extern "C" void isr_page_fault();
+extern "C" void isr_general_protection();
+extern "C" void isr_int80();
 
 namespace arch::x86_64 {
+
+namespace {
+
+constexpr uint16_t KERNEL_CODE = 0x08;
+constexpr uint16_t KERNEL_DATA = 0x10;
+constexpr uint16_t USER_CODE = 0x18 | 3;
+constexpr uint16_t USER_DATA = 0x20 | 3;
+constexpr uint16_t TSS_SELECTOR = 0x28;
+
+struct [[gnu::packed]] DescriptorTablePointer {
+    uint16_t limit;
+    uint64_t base;
+};
+
+struct [[gnu::packed]] Tss {
+    uint32_t reserved0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t reserved1;
+    uint64_t ist1;
+    uint64_t ist2;
+    uint64_t ist3;
+    uint64_t ist4;
+    uint64_t ist5;
+    uint64_t ist6;
+    uint64_t ist7;
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+};
+
+struct [[gnu::packed]] IdtEntry {
+    uint16_t offset_low;
+    uint16_t selector;
+    uint8_t ist;
+    uint8_t type_attr;
+    uint16_t offset_mid;
+    uint32_t offset_high;
+    uint32_t zero;
+};
+
+struct InterruptFrame {
+    uint64_t rax;
+    uint64_t rbx;
+    uint64_t rcx;
+    uint64_t rdx;
+    uint64_t rsi;
+    uint64_t rdi;
+    uint64_t rbp;
+    uint64_t r8;
+    uint64_t r9;
+    uint64_t r10;
+    uint64_t r11;
+    uint64_t r12;
+    uint64_t r13;
+    uint64_t r14;
+    uint64_t r15;
+    uint64_t vector;
+    uint64_t error;
+    uint64_t rip;
+    uint64_t cs;
+    uint64_t rflags;
+    uint64_t rsp;
+    uint64_t ss;
+};
+
+alignas(16) uint64_t gdt[7];
+Tss tss{};
+alignas(16) uint8_t kernel_transition_stack[16 * 1024];
+alignas(16) IdtEntry idt[256];
+
+uint64_t make_tss_low(uint64_t base, uint32_t limit) {
+    return (limit & 0xffffULL) |
+           ((base & 0xffffffULL) << 16) |
+           (0x89ULL << 40) |
+           (((limit >> 16) & 0xfULL) << 48) |
+           (((base >> 24) & 0xffULL) << 56);
+}
+
+void set_idt_gate(uint8_t vector, void (*handler)(), uint8_t dpl) {
+    const uint64_t offset = reinterpret_cast<uint64_t>(handler);
+    idt[vector] = IdtEntry{
+        .offset_low = static_cast<uint16_t>(offset),
+        .selector = KERNEL_CODE,
+        .ist = 0,
+        .type_attr = static_cast<uint8_t>(0x8e | (dpl << 5)),
+        .offset_mid = static_cast<uint16_t>(offset >> 16),
+        .offset_high = static_cast<uint32_t>(offset >> 32),
+        .zero = 0,
+    };
+}
+
+void print_fault_flag(const char* name, bool set) {
+    serial::write(name);
+    serial::write(set ? "yes" : "no");
+    serial::write(" ");
+}
+
+[[noreturn]] void stop_after_fault() {
+    serial::write("halting after fault\n");
+    halt_forever();
+}
+
+} // namespace
 
 uint64_t read_cr3() {
     uint64_t value;
     asm volatile("mov %%cr3, %0" : "=r"(value));
+    return value;
+}
+
+uint64_t read_cr2() {
+    uint64_t value;
+    asm volatile("mov %%cr2, %0" : "=r"(value));
     return value;
 }
 
@@ -22,27 +140,84 @@ void outb(uint16_t port, uint8_t value) {
     asm volatile("outb %0, %1" : : "a"(value), "Nd"(port));
 }
 
-void call_on_stack(void (*entry)(void*), void* start, void* stack_top) {
+void init_cpu_tables() {
+    gdt[0] = 0;
+    gdt[1] = 0x00af9a000000ffffULL;
+    gdt[2] = 0x00af92000000ffffULL;
+    gdt[3] = 0x00affa000000ffffULL;
+    gdt[4] = 0x00aff2000000ffffULL;
+
+    tss.rsp0 = reinterpret_cast<uint64_t>(kernel_transition_stack + sizeof(kernel_transition_stack));
+    tss.iomap_base = sizeof(Tss);
+
+    const uint64_t tss_base = reinterpret_cast<uint64_t>(&tss);
+    gdt[5] = make_tss_low(tss_base, sizeof(Tss) - 1);
+    gdt[6] = tss_base >> 32;
+
+    const DescriptorTablePointer gdtr{
+        .limit = static_cast<uint16_t>(sizeof(gdt) - 1),
+        .base = reinterpret_cast<uint64_t>(&gdt),
+    };
+    const uint16_t tss_selector = TSS_SELECTOR;
+
     asm volatile(
-        "mov %%rsp, %%r11\n"
-        "mov %%rbp, %%r10\n"
-        "mov %[stack_top], %%rsp\n"
-        "and $-16, %%rsp\n"
-        "push %%r10\n"
-        "push %%r11\n"
-        "xor %%rbp, %%rbp\n"
-        "mov %[start], %%rdi\n"
-        "call *%[entry]\n"
-        "pop %%r11\n"
-        "pop %%r10\n"
-        "mov %%r10, %%rbp\n"
-        "mov %%r11, %%rsp\n"
+        "lgdt %[gdtr]\n"
+        "pushq $%c[kcs]\n"
+        "leaq 1f(%%rip), %%rax\n"
+        "pushq %%rax\n"
+        "lretq\n"
+        "1:\n"
+        "mov $%c[kds], %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%ss\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "ltr %[tss]\n"
         :
-        : [entry] "r"(entry),
-          [start] "r"(start),
-          [stack_top] "r"(stack_top)
-        : "r10", "r11", "rdi", "memory"
+        : [gdtr] "m"(gdtr),
+          [kcs] "i"(KERNEL_CODE),
+          [kds] "i"(KERNEL_DATA),
+          [tss] "m"(tss_selector)
+        : "rax", "memory"
     );
+
+    set_idt_gate(14, isr_page_fault, 0);
+    set_idt_gate(13, isr_general_protection, 0);
+    set_idt_gate(0x80, isr_int80, 3);
+
+    const DescriptorTablePointer idtr{
+        .limit = static_cast<uint16_t>(sizeof(idt) - 1),
+        .base = reinterpret_cast<uint64_t>(&idt),
+    };
+    asm volatile("lidt %0" : : "m"(idtr) : "memory");
+    serial::write("GDT/TSS/IDT ready\n");
+}
+
+[[noreturn]] void enter_user(void (*entry)(), uint64_t stack_top) {
+    serial::write("entering ring 3\n");
+    asm volatile(
+        "cli\n"
+        "mov %w[uds], %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "pushq %[uds]\n"
+        "pushq %[rsp]\n"
+        "pushfq\n"
+        "popq %%rax\n"
+        "orq $0x200, %%rax\n"
+        "pushq %%rax\n"
+        "pushq %[ucs]\n"
+        "pushq %[rip]\n"
+        "iretq\n"
+        :
+        : [uds] "r"(static_cast<uint64_t>(USER_DATA)),
+          [ucs] "r"(static_cast<uint64_t>(USER_CODE)),
+          [rsp] "r"(stack_top),
+          [rip] "r"(reinterpret_cast<uint64_t>(entry))
+        : "rax", "memory"
+    );
+    __builtin_unreachable();
 }
 
 [[noreturn]] void halt_forever() {
@@ -52,3 +227,112 @@ void call_on_stack(void (*entry)(void*), void* start, void* stack_top) {
 }
 
 } // namespace arch::x86_64
+
+namespace arch::x86_64 {
+
+extern "C" void interrupt_dispatch(InterruptFrame* frame) {
+    if (frame->vector == 0x80) {
+        if (frame->rax == moonshot::ABI_SERIAL_WRITE) {
+            if (!mm::user_range_readable(frame->rdi, frame->rsi)) {
+                serial::write("ABI_SERIAL_WRITE rejected invalid user buffer\n");
+                frame->rax = UINT64_MAX;
+                return;
+            }
+            serial::write(reinterpret_cast<const char*>(frame->rdi), static_cast<size_t>(frame->rsi));
+            frame->rax = 0;
+            return;
+        }
+        if (frame->rax == moonshot::ABI_EXIT) {
+            serial::write("hello.elf exited via ABI with code ");
+            serial::write_hex(frame->rdi);
+            serial::write("\n");
+            halt_forever();
+        }
+        serial::write("unknown userspace ABI call ");
+        serial::write_hex(frame->rax);
+        serial::write("\n");
+        frame->rax = UINT64_MAX;
+        return;
+    }
+
+    serial::write("\n*** CPU FAULT ***\n");
+    serial::write("vector ");
+    serial::write_hex(frame->vector);
+    serial::write(" rip ");
+    serial::write_hex(frame->rip);
+    serial::write(" error ");
+    serial::write_hex(frame->error);
+    serial::write("\n");
+
+    if (frame->vector == 14) {
+        serial::write("cr2 ");
+        serial::write_hex(read_cr2());
+        serial::write("\n");
+        print_fault_flag("user=", (frame->error & (1ULL << 2)) != 0);
+        print_fault_flag("present=", (frame->error & (1ULL << 0)) != 0);
+        print_fault_flag("write=", (frame->error & (1ULL << 1)) != 0);
+        print_fault_flag("instruction=", (frame->error & (1ULL << 4)) != 0);
+        serial::write("\n");
+    }
+
+    stop_after_fault();
+}
+
+} // namespace arch::x86_64
+
+extern "C" void isr_common();
+extern "C" void isr_page_fault();
+extern "C" void isr_general_protection();
+extern "C" void isr_int80();
+
+asm(
+".global isr_common\n"
+"isr_common:\n"
+"    pushq %r15\n"
+"    pushq %r14\n"
+"    pushq %r13\n"
+"    pushq %r12\n"
+"    pushq %r11\n"
+"    pushq %r10\n"
+"    pushq %r9\n"
+"    pushq %r8\n"
+"    pushq %rbp\n"
+"    pushq %rdi\n"
+"    pushq %rsi\n"
+"    pushq %rdx\n"
+"    pushq %rcx\n"
+"    pushq %rbx\n"
+"    pushq %rax\n"
+"    movq %rsp, %rdi\n"
+"    call interrupt_dispatch\n"
+"    popq %rax\n"
+"    popq %rbx\n"
+"    popq %rcx\n"
+"    popq %rdx\n"
+"    popq %rsi\n"
+"    popq %rdi\n"
+"    popq %rbp\n"
+"    popq %r8\n"
+"    popq %r9\n"
+"    popq %r10\n"
+"    popq %r11\n"
+"    popq %r12\n"
+"    popq %r13\n"
+"    popq %r14\n"
+"    popq %r15\n"
+"    addq $16, %rsp\n"
+"    iretq\n"
+".global isr_page_fault\n"
+"isr_page_fault:\n"
+"    pushq $14\n"
+"    jmp isr_common\n"
+".global isr_general_protection\n"
+"isr_general_protection:\n"
+"    pushq $13\n"
+"    jmp isr_common\n"
+".global isr_int80\n"
+"isr_int80:\n"
+"    pushq $0\n"
+"    pushq $128\n"
+"    jmp isr_common\n"
+);

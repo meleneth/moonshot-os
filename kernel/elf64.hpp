@@ -3,10 +3,9 @@
 #include <stdint.h>
 
 namespace elf64 {
-using EntryPoint = void (*)(void*);
+using EntryPoint = void (*)();
 
 EntryPoint load_executable(const void* image, size_t size);
 
-uint8_t* hello_stack_base();
-uint8_t* hello_stack_top();
+uint64_t map_user_stack();
 }

@@ -1,9 +1,8 @@
 #pragma once
 
-extern "C" void jump_to_user(
-    void (*entry)(void*),
-    void* start,
-    void* stack_top
-);
+#include <stdint.h>
 
-extern "C" void local_probe(void*);
+extern "C" void jump_to_user(
+    void (*entry)(),
+    uint64_t stack_top
+);
