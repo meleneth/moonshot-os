@@ -1,3 +1,4 @@
+#include "arch/x86_64.hpp"
 #include "panic.hpp"
 #include "serial.hpp"
 
@@ -5,5 +6,5 @@
     serial::write("\n*** KERNEL PANIC ***\n");
     serial::write(message);
     serial::write("\n");
-    for (;;) asm volatile ("hlt");
+    arch::x86_64::halt_forever();
 }

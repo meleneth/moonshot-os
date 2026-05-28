@@ -6,7 +6,7 @@ ISO := $(BUILD)/moonshot.iso
 
 CXX := g++
 
-KERNEL_SRCS := $(wildcard kernel/*.cpp)
+KERNEL_SRCS := $(shell find kernel -name '*.cpp' | sort)
 EMBEDDED_HELLO := $(BUILD)/hello_elf.o
 
 KERNEL_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \

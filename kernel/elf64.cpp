@@ -1,4 +1,5 @@
 #include "elf64.hpp"
+#include "mm/paging.hpp"
 #include "panic.hpp"
 #include "serial.hpp"
 #include <stddef.h>
@@ -49,10 +50,23 @@ void* memcpy_local(void* dest, const void* src, size_t n) {
 }
 }
 
-alignas(4096) static uint8_t hello_load_area[64 * 1024];
+alignas(4096)
+__attribute__((section(".userstack")))
+static uint8_t hello_stack[16 * 1024];
+
 constexpr uint64_t USER_BASE = 0x0000000040000000;
 
 namespace elf64 {
+
+uint8_t* hello_stack_base() {
+    return hello_stack;
+}
+
+uint8_t* hello_stack_top() {
+    return hello_stack + sizeof(hello_stack);
+}
+
+
 EntryPoint load_executable(const void* image, size_t size) {
     if (size < sizeof(Elf64_Ehdr)) panic("ELF image too small");
 
@@ -72,6 +86,7 @@ EntryPoint load_executable(const void* image, size_t size) {
         auto* phdr = reinterpret_cast<const Elf64_Phdr*>(bytes + ehdr->e_phoff + i * ehdr->e_phentsize);
         if (phdr->p_type != PT_LOAD) continue;
         if (phdr->p_offset + phdr->p_filesz > size) panic("ELF segment outside image");
+        if (phdr->p_filesz > phdr->p_memsz) panic("ELF segment filesz exceeds memsz");
 
         serial::write("loading segment at ");
         serial::write_hex(phdr->p_vaddr);
@@ -81,12 +96,9 @@ EntryPoint load_executable(const void* image, size_t size) {
             panic("ELF segment below user base");
         }
 
-        auto offset = phdr->p_vaddr - USER_BASE;
-        if (offset + phdr->p_memsz > sizeof(hello_load_area)) {
-            panic("ELF segment does not fit load area");
-        }
+        mm::map_range(phdr->p_vaddr, phdr->p_memsz, mm::PageFlags::kernel_data());
 
-        auto* dest = hello_load_area + offset;
+        auto* dest = reinterpret_cast<void*>(phdr->p_vaddr);
         memcpy_local(dest, bytes + phdr->p_offset, static_cast<size_t>(phdr->p_filesz));
 
         auto* dest_bytes = reinterpret_cast<const uint8_t*>(dest);
@@ -126,11 +138,6 @@ EntryPoint load_executable(const void* image, size_t size) {
         panic("ELF entry below user base");
     }
 
-    auto entry_offset = ehdr->e_entry - USER_BASE;
-    if (entry_offset >= sizeof(hello_load_area)) {
-        panic("ELF entry outside load area");
-    }
-
-    return reinterpret_cast<EntryPoint>(hello_load_area + entry_offset);
+    return reinterpret_cast<EntryPoint>(ehdr->e_entry);
     }
 }

@@ -1,4 +1,5 @@
 build/
+qemu.log
 iso_root/boot/kernel.elf
 iso_root/boot/hello.elf
 iso_root/boot/limine/limine.conf
