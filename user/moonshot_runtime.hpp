@@ -75,6 +75,10 @@ inline uint64_t http_accept(Capability service, HttpInvocation* invocation) {
     );
 }
 
+inline uint64_t http_accept(Capability service, HttpInvocation& invocation) {
+    return http_accept(service, &invocation);
+}
+
 inline uint64_t http_response_set_status(Capability response, uint64_t status) {
     return cap_invoke(
         response,

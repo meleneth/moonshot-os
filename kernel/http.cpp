@@ -65,6 +65,10 @@ bool starts_with(const char* begin, const char* end, const char* prefix) {
     return true;
 }
 
+bool printable(char c) {
+    return c >= 0x20 && c <= 0x7e;
+}
+
 bool parse_request_line(const char* line) {
     const char* begin = line;
     const char* end = line + cstr_len(line);
@@ -100,6 +104,115 @@ bool read_user_bytes(uint64_t ptr, uint64_t size) {
     return mm::user_range_readable(ptr, size);
 }
 
+void reset_response_state() {
+    response_available = false;
+    response_started = false;
+    response_finished = false;
+    response_body_started = false;
+}
+
+bool enqueue_request_line(const char* line, uint64_t size) {
+    request = Request{};
+    invocation_accepted = false;
+    reset_response_state();
+
+    if (size + 1 > USER_HTTP_REQUEST_PAGE_SIZE) {
+        return false;
+    }
+
+    if (!request_page_mapped) {
+        mm::map_range(USER_HTTP_REQUEST_PAGE, USER_HTTP_REQUEST_PAGE_SIZE, mm::PageFlags::user_data());
+        request_page_mapped = true;
+    }
+
+    mm::mark_writable(USER_HTTP_REQUEST_PAGE, size + 1);
+    auto* user_request_line = reinterpret_cast<char*>(USER_HTTP_REQUEST_PAGE);
+    for (uint64_t i = 0; i < size; ++i) {
+        user_request_line[i] = line[i];
+    }
+    user_request_line[size] = '\0';
+    mm::mark_readonly(USER_HTTP_REQUEST_PAGE, size + 1);
+
+    request.valid = parse_request_line(user_request_line);
+    return request.valid;
+}
+
+bool read_http_request_line(char* buffer, size_t capacity, size_t* out_size) {
+    size_t size = 0;
+    bool discarding = false;
+
+    serial::write("waiting for HTTP request line\n");
+
+    for (;;) {
+        const char c = serial::read_char_blocking();
+
+        if (c == '\r' || c == '\n') {
+            if (c == '\n' && size == 0 && !discarding) {
+                continue;
+            }
+            serial::write("\n");
+            if (discarding) {
+                serial::write("request line too long; returning to HTTP accept loop\n");
+                discarding = false;
+                size = 0;
+                serial::write("waiting for HTTP request line\n");
+                continue;
+            }
+            buffer[size] = '\0';
+            *out_size = size;
+            return true;
+        }
+
+        if (c == '\b' || c == 0x7f) {
+            if (!discarding && size > 0) {
+                --size;
+                serial::write("\b \b");
+            }
+            continue;
+        }
+
+        if (!printable(c)) {
+            continue;
+        }
+
+        if (discarding) {
+            continue;
+        }
+
+        if (size + 1 >= capacity) {
+            serial::write("\nrequest line too long; discarding until newline\n");
+            discarding = true;
+            size = 0;
+            continue;
+        }
+
+        buffer[size++] = c;
+        serial::write_char(c);
+    }
+}
+
+void wait_for_queued_request() {
+    constexpr size_t LINE_BUFFER_SIZE = 512;
+    char line[LINE_BUFFER_SIZE]{};
+
+    while (!request.valid) {
+        size_t line_size = 0;
+        read_http_request_line(line, sizeof(line), &line_size);
+
+        serial::write("received line: ");
+        serial::write(line, line_size);
+        serial::write("\n");
+
+        if (!enqueue_request_line(line, line_size)) {
+            serial::write("parse failed\n");
+            serial::write("HTTP request parse error\n");
+            continue;
+        }
+
+        serial::write("parse succeeded; queued HTTP invocation\n");
+    }
+}
+
 moonshot::HttpRequestView request_view() {
     return moonshot::HttpRequestView{
         .method = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(request.method.data), request.method.size),
@@ -114,9 +227,7 @@ uint64_t handle_service(uint64_t selector, uint64_t arg0) {
     if (static_cast<moonshot::HttpServiceOp>(selector) != moonshot::HttpServiceOp::Accept) {
         return moonshot::ERR_INVALID;
     }
-    if (!request.valid) {
-        return moonshot::ERR_INVALID;
-    }
+    wait_for_queued_request();
     if (invocation_accepted) {
         return moonshot::ERR_NO_MORE;
     }
@@ -135,7 +246,7 @@ uint64_t handle_service(uint64_t selector, uint64_t arg0) {
     response_finished = false;
     response_body_started = false;
 
-    serial::write("HTTP service accepted one invocation\n");
+    serial::write("HTTP service accepted queued invocation\n");
     return moonshot::OK;
 }
 
@@ -218,6 +329,8 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
     }
     case moonshot::HttpResponseOp::Finish:
         if (!response_started) return moonshot::ERR_INVALID;
+        request = Request{};
+        invocation_accepted = false;
         response_finished = true;
         response_available = false;
         return 0;
@@ -231,32 +344,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
 namespace http {
 
 bool prepare_request_line(const char* line, uint64_t size) {
-    request = Request{};
-    invocation_accepted = false;
-    response_available = false;
-    response_started = false;
-    response_finished = false;
-    response_body_started = false;
-
-    if (size + 1 > USER_HTTP_REQUEST_PAGE_SIZE) {
-        return false;
-    }
-
-    if (!request_page_mapped) {
-        mm::map_range(USER_HTTP_REQUEST_PAGE, USER_HTTP_REQUEST_PAGE_SIZE, mm::PageFlags::user_data());
-        request_page_mapped = true;
-    }
-
-    mm::mark_writable(USER_HTTP_REQUEST_PAGE, size + 1);
-    auto* user_request_line = reinterpret_cast<char*>(USER_HTTP_REQUEST_PAGE);
-    for (uint64_t i = 0; i < size; ++i) {
-        user_request_line[i] = line[i];
-    }
-    user_request_line[size] = '\0';
-    mm::mark_readonly(USER_HTTP_REQUEST_PAGE, size + 1);
-
-    request.valid = parse_request_line(user_request_line);
-    return request.valid;
+    return enqueue_request_line(line, size);
 }
 
 void init_synthetic_request() {

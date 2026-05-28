@@ -77,12 +77,13 @@ extern "C" void _start(moonshot::ServiceStart* start) {
         moonshot::exit(1);
     }
 
-    moonshot::HttpInvocation invocation{};
-    const uint64_t accepted = moonshot::http_accept(start->http_service, &invocation);
-    if (accepted != moonshot::OK || invocation.abi_version != moonshot::ABI_VERSION) {
-        moonshot::exit(1);
-    }
+    for (;;) {
+        moonshot::HttpInvocation invocation{};
+        const uint64_t accepted = moonshot::http_accept(start->http_service, invocation);
+        if (accepted != moonshot::OK || invocation.abi_version != moonshot::ABI_VERSION) {
+            continue;
+        }
 
-    handle_request(invocation);
-    moonshot::exit(0);
+        handle_request(invocation);
+    }
 }
