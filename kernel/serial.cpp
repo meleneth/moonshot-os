@@ -8,6 +8,10 @@ constexpr uint16_t COM1 = 0x3F8;
 int transmit_empty() {
     return arch::x86_64::inb(COM1 + 5) & 0x20;
 }
+
+int receive_ready() {
+    return arch::x86_64::inb(COM1 + 5) & 0x01;
+}
 }
 
 namespace serial {
@@ -19,6 +23,15 @@ void init() {
     arch::x86_64::outb(COM1 + 3, 0x03);
     arch::x86_64::outb(COM1 + 2, 0xC7);
     arch::x86_64::outb(COM1 + 4, 0x0B);
+}
+
+bool input_ready() {
+    return receive_ready() != 0;
+}
+
+char read_char_blocking() {
+    while (!input_ready()) {}
+    return static_cast<char>(arch::x86_64::inb(COM1));
 }
 
 void write_char(char c) {

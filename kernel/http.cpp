@@ -26,8 +26,10 @@ constexpr uint64_t ERROR = UINT64_MAX;
 
 constexpr char REQUEST_LINE[] = "GET http://domain/page.html?foo=bar;baz=bam";
 constexpr uint64_t USER_HTTP_REQUEST_PAGE = 0x0000000070001000ULL;
+constexpr uint64_t USER_HTTP_REQUEST_PAGE_SIZE = 4096;
 
 Request request{};
+bool request_page_mapped = false;
 bool invocation_accepted = false;
 bool response_available = false;
 bool response_started = false;
@@ -228,7 +230,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
 
 namespace http {
 
-void init_synthetic_request() {
+bool prepare_request_line(const char* line, uint64_t size) {
     request = Request{};
     invocation_accepted = false;
     response_available = false;
@@ -236,19 +238,34 @@ void init_synthetic_request() {
     response_finished = false;
     response_body_started = false;
 
-    mm::map_range(USER_HTTP_REQUEST_PAGE, sizeof(REQUEST_LINE), mm::PageFlags::user_data());
-    auto* user_request_line = reinterpret_cast<char*>(USER_HTTP_REQUEST_PAGE);
-    for (size_t i = 0; i < sizeof(REQUEST_LINE); ++i) {
-        user_request_line[i] = REQUEST_LINE[i];
+    if (size + 1 > USER_HTTP_REQUEST_PAGE_SIZE) {
+        return false;
     }
-    mm::mark_readonly(USER_HTTP_REQUEST_PAGE, sizeof(REQUEST_LINE));
+
+    if (!request_page_mapped) {
+        mm::map_range(USER_HTTP_REQUEST_PAGE, USER_HTTP_REQUEST_PAGE_SIZE, mm::PageFlags::user_data());
+        request_page_mapped = true;
+    }
+
+    mm::mark_writable(USER_HTTP_REQUEST_PAGE, size + 1);
+    auto* user_request_line = reinterpret_cast<char*>(USER_HTTP_REQUEST_PAGE);
+    for (uint64_t i = 0; i < size; ++i) {
+        user_request_line[i] = line[i];
+    }
+    user_request_line[size] = '\0';
+    mm::mark_readonly(USER_HTTP_REQUEST_PAGE, size + 1);
 
     request.valid = parse_request_line(user_request_line);
+    return request.valid;
+}
+
+void init_synthetic_request() {
+    const bool ok = prepare_request_line(REQUEST_LINE, sizeof(REQUEST_LINE) - 1);
 
     serial::write("synthetic HTTP request: ");
     serial::write(REQUEST_LINE);
     serial::write("\n");
-    if (!request.valid) {
+    if (!ok) {
         serial::write("synthetic HTTP request failed to parse\n");
     }
 }

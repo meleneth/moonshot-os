@@ -7,6 +7,7 @@
 namespace http {
 
 void init_synthetic_request();
+bool prepare_request_line(const char* line, uint64_t size);
 uint64_t cap_invoke(
     moonshot::Capability capability,
     uint64_t selector,

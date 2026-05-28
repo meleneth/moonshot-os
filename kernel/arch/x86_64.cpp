@@ -8,6 +8,13 @@ extern "C" void isr_page_fault();
 extern "C" void isr_general_protection();
 extern "C" void isr_int80();
 
+extern "C" {
+uint64_t moonshot_user_return_rsp = 0;
+uint64_t moonshot_user_return_rip = 0;
+uint64_t moonshot_user_exit_code = 0;
+uint8_t moonshot_user_exit_requested = 0;
+}
+
 namespace arch::x86_64 {
 
 namespace {
@@ -195,9 +202,19 @@ void init_cpu_tables() {
     serial::write("GDT/TSS/IDT ready\n");
 }
 
-[[noreturn]] void enter_user(void (*entry)(), uint64_t stack_top, uint64_t arg0) {
+uint64_t enter_user(void (*entry)(), uint64_t stack_top, uint64_t arg0) {
     serial::write("entering ring 3\n");
+    moonshot_user_exit_requested = 0;
     asm volatile(
+        "pushq %%rbx\n"
+        "pushq %%rbp\n"
+        "pushq %%r12\n"
+        "pushq %%r13\n"
+        "pushq %%r14\n"
+        "pushq %%r15\n"
+        "movq %%rsp, moonshot_user_return_rsp(%%rip)\n"
+        "leaq 1f(%%rip), %%rax\n"
+        "movq %%rax, moonshot_user_return_rip(%%rip)\n"
         "cli\n"
         "movq %[arg0], %%rdi\n"
         "mov %w[uds], %%ax\n"
@@ -212,6 +229,13 @@ void init_cpu_tables() {
         "pushq %[ucs]\n"
         "pushq %[rip]\n"
         "iretq\n"
+        "1:\n"
+        "popq %%r15\n"
+        "popq %%r14\n"
+        "popq %%r13\n"
+        "popq %%r12\n"
+        "popq %%rbp\n"
+        "popq %%rbx\n"
         :
         : [uds] "r"(static_cast<uint64_t>(USER_DATA)),
           [ucs] "r"(static_cast<uint64_t>(USER_CODE)),
@@ -220,7 +244,7 @@ void init_cpu_tables() {
           [arg0] "r"(arg0)
         : "rax", "rdi", "memory"
     );
-    __builtin_unreachable();
+    return moonshot_user_exit_code;
 }
 
 [[noreturn]] void halt_forever() {
@@ -249,7 +273,9 @@ extern "C" void interrupt_dispatch(InterruptFrame* frame) {
             serial::write("userspace exited via ABI with code ");
             serial::write_hex(frame->rdi);
             serial::write("\n");
-            halt_forever();
+            moonshot_user_exit_code = frame->rdi;
+            moonshot_user_exit_requested = 1;
+            return;
         }
         if (frame->rax == moonshot::ABI_CAP_INVOKE) {
             frame->rax = http::cap_invoke(frame->rdi, frame->rsi, frame->rdx, frame->rcx, frame->r8);
@@ -312,6 +338,8 @@ asm(
 "    pushq %rax\n"
 "    movq %rsp, %rdi\n"
 "    call interrupt_dispatch\n"
+"    cmpb $0, moonshot_user_exit_requested(%rip)\n"
+"    jne 1f\n"
 "    popq %rax\n"
 "    popq %rbx\n"
 "    popq %rcx\n"
@@ -329,6 +357,10 @@ asm(
 "    popq %r15\n"
 "    addq $16, %rsp\n"
 "    iretq\n"
+"1:\n"
+"    movq moonshot_user_return_rsp(%rip), %rsp\n"
+"    movb $0, moonshot_user_exit_requested(%rip)\n"
+"    jmp *moonshot_user_return_rip(%rip)\n"
 ".global isr_page_fault\n"
 "isr_page_fault:\n"
 "    pushq $14\n"

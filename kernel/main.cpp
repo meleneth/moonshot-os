@@ -115,6 +115,64 @@ moonshot::ServiceStart* map_service_start_frame() {
     return start;
 }
 
+bool printable(char c) {
+    return c >= 0x20 && c <= 0x7e;
+}
+
+bool read_http_request_line(char* buffer, size_t capacity, size_t* out_size) {
+    size_t size = 0;
+    bool discarding = false;
+
+    serial::write("waiting for HTTP request line\n");
+
+    for (;;) {
+        const char c = serial::read_char_blocking();
+
+        if (c == '\r' || c == '\n') {
+            if (c == '\n' && size == 0 && !discarding) {
+                continue;
+            }
+            serial::write("\n");
+            if (discarding) {
+                serial::write("request line too long; returning to serial loop\n");
+                discarding = false;
+                size = 0;
+                serial::write("waiting for HTTP request line\n");
+                continue;
+            }
+            buffer[size] = '\0';
+            *out_size = size;
+            return true;
+        }
+
+        if (c == '\b' || c == 0x7f) {
+            if (!discarding && size > 0) {
+                --size;
+                serial::write("\b \b");
+            }
+            continue;
+        }
+
+        if (!printable(c)) {
+            continue;
+        }
+
+        if (discarding) {
+            continue;
+        }
+
+        if (size + 1 >= capacity) {
+            serial::write("\nrequest line too long; discarding until newline\n");
+            discarding = true;
+            size = 0;
+            continue;
+        }
+
+        buffer[size++] = c;
+        serial::write_char(c);
+    }
+}
+
 }
 
 extern "C" void kmain() {
@@ -143,14 +201,8 @@ extern "C" void kmain() {
     arch::x86_64::init_cpu_tables();
 
     const limine_file* user_module = find_module("initial_web_response.elf");
-    bool http_handler = true;
     if (user_module == nullptr) {
-        serial::write("initial_web_response.elf unavailable, falling back to hello.elf\n");
-        user_module = find_module("hello.elf");
-        http_handler = false;
-    }
-    if (user_module == nullptr) {
-        panic("Limine userspace module unavailable");
+        panic("initial_web_response.elf unavailable");
     }
 
     const void* user_image = user_module->address;
@@ -166,25 +218,40 @@ extern "C" void kmain() {
 
     auto entry = elf64::load_executable(user_image, user_size);
     auto stack_top = elf64::map_user_stack();
-    uint64_t user_arg0 = 0;
-
-    if (http_handler) {
-        http::init_synthetic_request();
-        user_arg0 = reinterpret_cast<uint64_t>(map_service_start_frame());
-    }
+    uint64_t user_arg0 = reinterpret_cast<uint64_t>(map_service_start_frame());
 
     serial::write("user stack top ");
     serial::write_hex(stack_top);
     serial::write("\n");
 
-    serial::write("jumping to user entry ");
-    serial::write_hex(reinterpret_cast<uint64_t>(entry));
-    serial::write("\n");
+    constexpr size_t LINE_BUFFER_SIZE = 512;
+    char line[LINE_BUFFER_SIZE]{};
 
-    jump_to_user(entry, stack_top, user_arg0);
+    for (;;) {
+        size_t line_size = 0;
+        read_http_request_line(line, sizeof(line), &line_size);
 
-    serial::write("kernel reached end of bringup path\n");
+        serial::write("received line: ");
+        serial::write(line, line_size);
+        serial::write("\n");
 
-    arch::x86_64::halt_forever();
-    panic("user executable returned");
+        if (!http::prepare_request_line(line, line_size)) {
+            serial::write("parse failed\n");
+            serial::write("HTTP request parse error\n");
+            serial::write("returning to serial loop\n");
+            continue;
+        }
+
+        serial::write("parse succeeded\n");
+        serial::write("invoking initial_web_response\n");
+        serial::write("jumping to user entry ");
+        serial::write_hex(reinterpret_cast<uint64_t>(entry));
+        serial::write("\n");
+
+        const uint64_t exit_code = jump_to_user(entry, stack_top, user_arg0);
+        serial::write("userspace exited; code ");
+        serial::write_hex(exit_code);
+        serial::write("\n");
+        serial::write("returning to serial loop\n");
+    }
 }

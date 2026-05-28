@@ -134,6 +134,27 @@ void clear_writable_for_page(uint64_t virt) {
     pte &= ~WRITABLE;
 }
 
+void set_writable_for_page(uint64_t virt) {
+    const mm::PhysAddr pml4_phys = arch::x86_64::read_cr3() & ENTRY_ADDR_MASK;
+    auto* pml4 = table_from_phys(pml4_phys);
+
+    uint64_t entry = pml4[table_index(virt, 39)];
+    if ((entry & PRESENT) == 0 || (entry & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pdpt = table_from_phys(entry_phys(entry));
+    entry = pdpt[table_index(virt, 30)];
+    if ((entry & PRESENT) == 0 || (entry & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pd = table_from_phys(entry_phys(entry));
+    entry = pd[table_index(virt, 21)];
+    if ((entry & PRESENT) == 0 || (entry & PAGE_SIZE_ENTRY) != 0) return;
+
+    auto* pt = table_from_phys(entry_phys(entry));
+    uint64_t& pte = pt[table_index(virt, 12)];
+    if ((pte & PRESENT) == 0) return;
+    pte |= WRITABLE;
+}
+
 } // namespace
 
 namespace mm {
@@ -201,6 +222,19 @@ void mark_readonly(VirtAddr virt, uint64_t bytes) {
     const VirtAddr end = align_up(virt + bytes);
     for (VirtAddr page = start; page < end; page += PAGE_SIZE) {
         clear_writable_for_page(page);
+        arch::x86_64::invlpg(reinterpret_cast<void*>(page));
+    }
+}
+
+void mark_writable(VirtAddr virt, uint64_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+
+    const VirtAddr start = align_down(virt);
+    const VirtAddr end = align_up(virt + bytes);
+    for (VirtAddr page = start; page < end; page += PAGE_SIZE) {
+        set_writable_for_page(page);
         arch::x86_64::invlpg(reinterpret_cast<void*>(page));
     }
 }

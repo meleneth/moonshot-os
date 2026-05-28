@@ -2,7 +2,7 @@
 #include "arch/x86_64.hpp"
 #include "serial.hpp"
 
-extern "C" void jump_to_user(
+extern "C" uint64_t jump_to_user(
     void (*entry)(),
     uint64_t stack_top,
     uint64_t arg0
@@ -15,5 +15,5 @@ extern "C" void jump_to_user(
     serial::write(" arg0 ");
     serial::write_hex(arg0);
     serial::write("\n");
-    arch::x86_64::enter_user(entry, stack_top, arg0);
+    return arch::x86_64::enter_user(entry, stack_top, arg0);
 }

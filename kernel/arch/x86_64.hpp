@@ -10,7 +10,7 @@ void invlpg(void* addr);
 uint8_t inb(uint16_t port);
 void outb(uint16_t port, uint8_t value);
 void init_cpu_tables();
-[[noreturn]] void enter_user(void (*entry)(), uint64_t stack_top, uint64_t arg0);
+uint64_t enter_user(void (*entry)(), uint64_t stack_top, uint64_t arg0);
 [[noreturn]] void halt_forever();
 
 } // namespace arch::x86_64
