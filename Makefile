@@ -7,7 +7,6 @@ ISO := $(BUILD)/moonshot.iso
 CXX := g++
 
 KERNEL_SRCS := $(shell find kernel -name '*.cpp' | sort)
-EMBEDDED_HELLO := $(BUILD)/hello_elf.o
 
 KERNEL_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
 	-fno-stack-protector -fno-pie -no-pie \
@@ -22,9 +21,11 @@ USER_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
 	-Wall -Wextra -O2 -g \
 	-nostdlib -static
 
-.PHONY: all run run-uefi clean check-limine
+.PHONY: all iso run run-uefi clean check-limine
 
 all: $(ISO)
+
+iso: $(ISO)
 
 check-limine:
 	@test -x "$(LIMINE)/limine" || (echo "Missing $(LIMINE)/limine"; exit 1)
@@ -39,18 +40,16 @@ $(BUILD):
 $(BUILD)/hello.elf: user/hello.cpp user/user_linker.ld shared/moonshot_abi.hpp | $(BUILD)
 	$(CXX) $(USER_CXXFLAGS) -Ishared -T user/user_linker.ld -o $@ user/hello.cpp
 
-$(EMBEDDED_HELLO): $(BUILD)/hello.elf | $(BUILD)
-	objcopy -I binary -O elf64-x86-64 -B i386:x86-64 $< $@
+$(BUILD)/kernel.elf: $(KERNEL_SRCS) kernel/linker.ld kernel/limine.h shared/moonshot_abi.hpp | $(BUILD)
+	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -Ishared -T kernel/linker.ld -o $@ $(KERNEL_SRCS)
 
-$(BUILD)/kernel.elf: $(KERNEL_SRCS) kernel/linker.ld kernel/limine.h shared/moonshot_abi.hpp $(EMBEDDED_HELLO) | $(BUILD)
-	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -Ishared -T kernel/linker.ld -o $@ $(KERNEL_SRCS) $(EMBEDDED_HELLO)
-
-$(ISO): check-limine $(BUILD)/kernel.elf limine.conf
+$(ISO): check-limine $(BUILD)/kernel.elf $(BUILD)/hello.elf limine.conf
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine
 	mkdir -p $(ISO_ROOT)/EFI/BOOT
 
 	cp $(BUILD)/kernel.elf $(ISO_ROOT)/boot/kernel.elf
+	cp $(BUILD)/hello.elf $(ISO_ROOT)/boot/hello.elf
 	cp limine.conf $(ISO_ROOT)/boot/limine/limine.conf
 
 	cp $(LIMINE)/limine-bios.sys $(ISO_ROOT)/boot/limine/
@@ -77,6 +76,7 @@ run: $(ISO)
 	qemu-system-x86_64 \
 		-M q35 \
 		-cdrom $(ISO) \
+		-display none \
 		-serial stdio \
 		-no-reboot \
 		-no-shutdown \
@@ -91,6 +91,7 @@ run-uefi: $(ISO)
 		-M q35 \
 		-bios /usr/share/OVMF/OVMF_CODE.fd \
 		-cdrom $(ISO) \
+		-display none \
 		-serial stdio \
 		-no-reboot \
 		-no-shutdown \

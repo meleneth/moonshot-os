@@ -34,11 +34,17 @@ volatile limine_hhdm_request hhdm_request = {
     .response = nullptr,
 };
 
+__attribute__((used, section(".limine_requests")))
+volatile limine_module_request module_request = {
+    .id = LIMINE_MODULE_REQUEST_ID,
+    .revision = 0,
+    .response = nullptr,
+    .internal_module_count = 0,
+    .internal_modules = nullptr,
+};
+
 __attribute__((used, section(".limine_requests_end")))
 volatile uint64_t requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
-
-extern "C" const unsigned char _binary_build_hello_elf_start[];
-extern "C" const unsigned char _binary_build_hello_elf_end[];
 
 constexpr uint64_t SERIAL_WRITE_CAP = 0x6d73686f745f7330ULL;
 constexpr auto SERIAL_WRITE_OP = moonshot::Op::serial_write();
@@ -60,7 +66,56 @@ uint64_t moonshot_probe(uint64_t value) {
     return 0;
 }
 
+bool cstr_contains(const char* haystack, const char* needle) {
+    if (haystack == nullptr || needle == nullptr) return false;
 
+    for (const char* h = haystack; *h != '\0'; ++h) {
+        const char* hp = h;
+        const char* np = needle;
+        while (*hp != '\0' && *np != '\0' && *hp == *np) {
+            ++hp;
+            ++np;
+        }
+        if (*np == '\0') return true;
+    }
+
+    return false;
+}
+
+const limine_file* find_hello_module() {
+    auto* response = module_request.response;
+    if (response == nullptr) {
+        serial::write("Limine module response unavailable\n");
+        return nullptr;
+    }
+
+    serial::write("Limine module count ");
+    serial::write_hex(response->module_count);
+    serial::write("\n");
+
+    for (uint64_t i = 0; i < response->module_count; ++i) {
+        const limine_file* module = response->modules[i];
+        if (module == nullptr) continue;
+
+        serial::write("Limine module ");
+        serial::write_hex(i);
+        serial::write(" path ");
+        serial::write(module->path != nullptr ? module->path : "(null)");
+        serial::write(" cmdline ");
+        serial::write(module->string != nullptr ? module->string : "(null)");
+        serial::write(" addr ");
+        serial::write_hex(reinterpret_cast<uint64_t>(module->address));
+        serial::write(" size ");
+        serial::write_hex(module->size);
+        serial::write("\n");
+
+        if (cstr_contains(module->path, "hello.elf") || cstr_contains(module->string, "hello.elf")) {
+            return module;
+        }
+    }
+
+    return nullptr;
+}
 
 }
 
@@ -80,11 +135,15 @@ extern "C" void kmain() {
 
     mm::init_physical_allocator(memmap_request.response, hhdm_request.response->offset);
 
-    const void* hello_image = _binary_build_hello_elf_start;
-    const size_t hello_size = static_cast<size_t>(_binary_build_hello_elf_end - _binary_build_hello_elf_start);
+    const limine_file* hello_module = find_hello_module();
+    if (hello_module == nullptr) {
+        panic("Limine hello.elf module unavailable");
+    }
 
+    const void* hello_image = hello_module->address;
+    const size_t hello_size = static_cast<size_t>(hello_module->size);
 
-    serial::write("embedded hello.elf at ");
+    serial::write("using Limine module hello.elf at ");
     serial::write_hex(reinterpret_cast<uint64_t>(hello_image));
     serial::write(" size ");
     serial::write_hex(hello_size);

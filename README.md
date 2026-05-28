@@ -6,7 +6,7 @@ Current capabilities:
 
 * boots with Limine under QEMU
 * prints to serial
-* loads an embedded `hello.elf`
+* loads `hello.elf` as a Limine boot module
 * parses enough ELF64 to find `PT_LOAD` segments
 * maps and enters a userspace executable
 
@@ -56,8 +56,8 @@ Serial output is wired to stdio.
 
 ```text
 kernel/       freestanding C++ kernel
-user/         freestanding ELF module embedded into the kernel image
-iso_root/     ISO staging tree
+user/         freestanding ELF module packaged into the boot ISO
+build/        build products and ISO staging tree
 third_party/  Limine checkout lives here
 ```
 
@@ -80,7 +80,7 @@ The kernel currently does the minimum necessary to:
 
 1. boot
 2. establish memory management
-3. map an embedded userspace ELF
+3. map a userspace ELF loaded as a Limine module
 4. transfer execution
 
 First boot. Then dignity.
