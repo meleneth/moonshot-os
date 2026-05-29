@@ -125,4 +125,24 @@ inline uint64_t http_response_finish(Capability response) {
     return cap_invoke(response, static_cast<uint64_t>(HttpResponseOp::Finish));
 }
 
+inline uint64_t delay_after(Capability delay_service, uint64_t milliseconds) {
+    return cap_invoke(
+        delay_service,
+        static_cast<uint64_t>(DelayServiceOp::After),
+        milliseconds
+    );
+}
+
+inline uint64_t wait_event(Capability event_port, Event* event) {
+    return cap_invoke(
+        event_port,
+        static_cast<uint64_t>(EventPortOp::Wait),
+        reinterpret_cast<uint64_t>(event)
+    );
+}
+
+inline uint64_t wait_event(Capability event_port, Event& event) {
+    return wait_event(event_port, &event);
+}
+
 } // namespace moonshot

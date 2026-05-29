@@ -23,6 +23,9 @@ METRIC_NAMES = {
     8: "moonshot_lifecycle_rejects_total",
     9: "moonshot_writev_calls_total",
     10: "moonshot_request_storage_rejects_total",
+    11: "moonshot_invocations_suspended_total",
+    12: "moonshot_invocations_resumed_total",
+    13: "moonshot_delay_requests_total",
 }
 
 

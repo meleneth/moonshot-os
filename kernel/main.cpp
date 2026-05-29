@@ -1,5 +1,6 @@
 #include "elf64.hpp"
 #include "arch/x86_64.hpp"
+#include "delay_service.hpp"
 #include "http.hpp"
 #include "mm/paging.hpp"
 #include "mm/physical_allocator.hpp"
@@ -112,7 +113,9 @@ moonshot::ServiceStart* map_service_start_frame() {
     start->abi_version = moonshot::ABI_VERSION;
     start->http_service = moonshot::CAP_HTTP_SERVICE;
     start->log = moonshot::CAP_LOG;
-    serial::write("mapped ServiceStart with HTTP service capability\n");
+    start->delay_service = moonshot::CAP_DELAY_SERVICE;
+    start->event_port = moonshot::CAP_EVENT_PORT;
+    serial::write("mapped ServiceStart with HTTP and delay capabilities\n");
     return start;
 }
 
@@ -142,7 +145,9 @@ extern "C" void kmain() {
         mm::allocator_region_end() - mm::allocator_region_start()
     );
     arch::x86_64::init_cpu_tables();
+    delay_service::init();
     virtio_net::init();
+    arch::x86_64::enable_irq(0);
     arch::x86_64::enable_irq(4);
     serial::enable_receive_interrupts();
 

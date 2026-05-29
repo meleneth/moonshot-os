@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "delay_service.hpp"
 #include "http_ingress.hpp"
 #include "http_lifecycle.hpp"
 #include "http_parse.hpp"
@@ -176,6 +177,42 @@ TEST_CASE("RingBuffer pushes, pops, and reports overflow") {
     REQUIRE(ring.pop(&out));
     CHECK(out == 'c');
     CHECK_FALSE(ring.pop(&out));
+}
+
+TEST_CASE("DelayQueue schedules delays and expires in wake-time order") {
+    delay_service::DelayQueue queue;
+
+    const uint64_t slow = queue.schedule(100, 50);
+    const uint64_t fast = queue.schedule(100, 10);
+    const uint64_t middle = queue.schedule(100, 25);
+
+    REQUIRE(slow != 0);
+    REQUIRE(fast != 0);
+    REQUIRE(middle != 0);
+
+    uint64_t token = 0;
+    CHECK_FALSE(queue.pop_expired(109, &token));
+
+    REQUIRE(queue.pop_expired(110, &token));
+    CHECK(token == fast);
+
+    REQUIRE(queue.pop_expired(125, &token));
+    CHECK(token == middle);
+
+    REQUIRE(queue.pop_expired(150, &token));
+    CHECK(token == slow);
+    CHECK(queue.empty());
+}
+
+TEST_CASE("DelayQueue preserves completion tokens") {
+    delay_service::DelayQueue queue;
+
+    const uint64_t token = queue.schedule(0, 1);
+    REQUIRE(token != 0);
+
+    uint64_t completed = 0;
+    REQUIRE(queue.pop_expired(1, &completed));
+    CHECK(completed == token);
 }
 
 TEST_CASE("Metrics frame payload is little-endian and explicit") {

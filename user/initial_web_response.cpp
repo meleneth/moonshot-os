@@ -46,9 +46,40 @@ moonshot::ByteSpan query_param(moonshot::ByteSpan query, const char* name) {
     return moonshot::ByteSpan{.data = query.data + query.size, .size = 0};
 }
 
-void handle_request(const moonshot::HttpInvocation& invocation) {
+void respond_text(moonshot::Capability response, const char* body) {
+    moonshot::http_response_set_status(response, 200);
+    moonshot::http_response_add_header(response, "content-type", "text/plain");
+    moonshot::http_response_write(response, body);
+    moonshot::http_response_finish(response);
+}
+
+void handle_request(
+    const moonshot::HttpInvocation& invocation,
+    moonshot::Capability delay_service,
+    moonshot::Capability event_port
+) {
     const moonshot::Capability response = invocation.response;
     const auto& request = invocation.request_view;
+
+    if (byte_span_equals(request.path, "/sleep")) {
+        const uint64_t token = moonshot::delay_after(delay_service, 1000);
+        if (token == moonshot::ERR_INVALID || token == moonshot::ERR_NO_MORE) {
+            respond_text(response, "delay error\n");
+            return;
+        }
+
+        moonshot::Event event{};
+        const uint64_t waited = moonshot::wait_event(event_port, event);
+        if (waited != moonshot::OK
+            || event.kind != moonshot::EventKind::DelayComplete
+            || event.token != token) {
+            respond_text(response, "delay completion error\n");
+            return;
+        }
+
+        respond_text(response, "slept\n");
+        return;
+    }
 
     const moonshot::ByteSpan foo = query_param(request.query, "foo");
     const moonshot::ByteSpan baz = query_param(request.query, "baz");
@@ -148,6 +179,6 @@ extern "C" void _start(moonshot::ServiceStart* start) {
             continue;
         }
 
-        handle_request(invocation);
+        handle_request(invocation, start->delay_service, start->event_port);
     }
 }

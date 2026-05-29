@@ -1,5 +1,6 @@
 #include "http.hpp"
 
+#include "delay_service.hpp"
 #include "http_ingress.hpp"
 #include "http_lifecycle.hpp"
 #include "http_parse.hpp"
@@ -601,6 +602,9 @@ uint64_t cap_invoke(
         if (selector != 1 || !read_user_bytes(arg0, arg1)) return moonshot::ERR_INVALID;
         serial::write(reinterpret_cast<const char*>(arg0), static_cast<size_t>(arg1));
         return arg1;
+    }
+    if (capability == moonshot::CAP_DELAY_SERVICE || capability == moonshot::CAP_EVENT_PORT) {
+        return delay_service::cap_invoke(capability, selector, arg0);
     }
 
     serial::write("HTTP lifecycle violation: unknown capability ");

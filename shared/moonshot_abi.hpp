@@ -13,6 +13,7 @@ using Capability = uint64_t;
 
 constexpr uint64_t ABI_VERSION = 1;
 constexpr uint64_t OK = 0;
+constexpr uint64_t SUSPENDED = UINT64_MAX - 4;
 constexpr uint64_t ERR_INVALID = UINT64_MAX - 1;
 constexpr uint64_t ERR_NO_MORE = UINT64_MAX - 2;
 
@@ -20,6 +21,8 @@ constexpr Capability CAP_HTTP_SERVICE = 1;
 constexpr Capability CAP_HTTP_RESPONSE = 2;
 constexpr Capability CAP_LOG = 3;
 constexpr Capability CAP_HTTP_REQUEST = 4;
+constexpr Capability CAP_DELAY_SERVICE = 5;
+constexpr Capability CAP_EVENT_PORT = 6;
 
 constexpr uint64_t HTTP_RESPONSE_MAX_WRITEV = 64;
 
@@ -33,6 +36,19 @@ enum class HttpResponseOp : uint64_t {
     Write = 0x102,
     Finish = 0x103,
     Writev = 0x104,
+};
+
+enum class DelayServiceOp : uint64_t {
+    After = 1,
+};
+
+enum class EventPortOp : uint64_t {
+    Wait = 1,
+};
+
+enum class EventKind : uint64_t {
+    None = 0,
+    DelayComplete = 1,
 };
 
 struct ByteSpan {
@@ -60,6 +76,8 @@ struct ServiceStart {
     uint64_t abi_version;
     Capability http_service;
     Capability log;
+    Capability delay_service;
+    Capability event_port;
 };
 
 struct HttpInvocation {
@@ -72,6 +90,11 @@ struct HttpInvocation {
 struct HeaderArgs {
     ByteSpan name;
     ByteSpan value;
+};
+
+struct Event {
+    EventKind kind;
+    uint64_t token;
 };
 
 // int $0x80 ABI register convention:
@@ -91,5 +114,7 @@ struct HeaderArgs {
 // Writev uses rdx=pointer to ByteSpan array, rcx=span count.
 // Writev accepts at most HTTP_RESPONSE_MAX_WRITEV spans.
 // Finish takes no extra arguments.
+// DelayService After uses rdx=milliseconds and returns a DelayToken.
+// EventPort Wait uses rdx=pointer to Event.
 
 } // namespace moonshot

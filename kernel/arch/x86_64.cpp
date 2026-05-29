@@ -1,4 +1,5 @@
 #include "arch/x86_64.hpp"
+#include "delay_service.hpp"
 #include "http.hpp"
 #include "mm/paging.hpp"
 #include "moonshot_abi.hpp"
@@ -7,6 +8,7 @@
 extern "C" void isr_page_fault();
 extern "C" void isr_general_protection();
 extern "C" void isr_int80();
+extern "C" void isr_irq0();
 extern "C" void isr_irq4();
 
 extern "C" {
@@ -26,6 +28,7 @@ constexpr uint16_t USER_CODE = 0x18 | 3;
 constexpr uint16_t USER_DATA = 0x20 | 3;
 constexpr uint16_t TSS_SELECTOR = 0x28;
 constexpr uint8_t PIC_VECTOR_BASE = 0x20;
+constexpr uint8_t IRQ_TIMER = 0;
 constexpr uint8_t IRQ_COM1 = 4;
 
 struct [[gnu::packed]] DescriptorTablePointer {
@@ -129,6 +132,17 @@ void remap_pic() {
     outb(PIC1_DATA, 0xff);
     outb(PIC2_DATA, 0xff);
     serial::write("PIC remapped and masked\n");
+}
+
+void init_pit_100hz() {
+    constexpr uint16_t PIT_COMMAND = 0x43;
+    constexpr uint16_t PIT_CHANNEL0 = 0x40;
+    constexpr uint16_t PIT_DIVISOR = 11932;
+
+    outb(PIT_COMMAND, 0x36);
+    outb(PIT_CHANNEL0, static_cast<uint8_t>(PIT_DIVISOR & 0xff));
+    outb(PIT_CHANNEL0, static_cast<uint8_t>((PIT_DIVISOR >> 8) & 0xff));
+    serial::write("PIT timer initialized at 100 Hz\n");
 }
 
 void send_pic_eoi(uint8_t irq) {
@@ -242,6 +256,7 @@ void init_cpu_tables() {
     set_idt_gate(14, isr_page_fault, 0);
     set_idt_gate(13, isr_general_protection, 0);
     set_idt_gate(0x80, isr_int80, 3);
+    set_idt_gate(PIC_VECTOR_BASE + IRQ_TIMER, isr_irq0, 0);
     set_idt_gate(PIC_VECTOR_BASE + IRQ_COM1, isr_irq4, 0);
 
     const DescriptorTablePointer idtr{
@@ -250,6 +265,7 @@ void init_cpu_tables() {
     };
     asm volatile("lidt %0" : : "m"(idtr) : "memory");
     remap_pic();
+    init_pit_100hz();
     serial::write("GDT/TSS/IDT ready\n");
 }
 
@@ -316,6 +332,12 @@ uint64_t enter_user(void (*entry)(), uint64_t stack_top, uint64_t arg0) {
 namespace arch::x86_64 {
 
 extern "C" void interrupt_dispatch(InterruptFrame* frame) {
+    if (frame->vector == PIC_VECTOR_BASE + IRQ_TIMER) {
+        delay_service::on_timer_tick();
+        send_pic_eoi(IRQ_TIMER);
+        return;
+    }
+
     if (frame->vector == PIC_VECTOR_BASE + IRQ_COM1) {
         serial::handle_receive_interrupt();
         send_pic_eoi(IRQ_COM1);
@@ -438,6 +460,11 @@ asm(
 "isr_int80:\n"
 "    pushq $0\n"
 "    pushq $128\n"
+"    jmp isr_common\n"
+".global isr_irq0\n"
+"isr_irq0:\n"
+"    pushq $0\n"
+"    pushq $32\n"
 "    jmp isr_common\n"
 ".global isr_irq4\n"
 "isr_irq4:\n"
