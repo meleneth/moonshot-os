@@ -107,6 +107,37 @@ Metrics bridge:
 make run-metrics
 ```
 
+Observability quickstart:
+
+```bash
+# terminal 1: run QEMU with UDP socket networking
+make run-net-rx
+```
+
+```bash
+# terminal 2: poll Moonshot metrics frames and expose Prometheus text
+make run-metrics
+```
+
+```bash
+# terminal 3: start Prometheus and Grafana
+docker compose -f docker-compose.grafana.yml up
+```
+
+```bash
+# terminal 4: inject a delayed request through the metrics bridge forwarding port
+scripts/send-virtio-net-frame.py --qemu-port 5557 --local-port 0 "GET http://demo/sleep"
+```
+
+Verify the bridge endpoint:
+
+```bash
+curl -s http://127.0.0.1:9109/metrics | grep -E 'moonshot_(http_ingress_accepted|invocations_accepted|responses_finished|writev_calls|delay_requests|invocations_suspended|invocations_resumed|lifecycle_rejects)_total'
+```
+
+Grafana is available at `http://127.0.0.1:3000` with `admin` / `admin`.
+Open Dashboards, then `Moonshot / Moonshot Current Metrics`.
+
 Tests:
 
 ```bash
