@@ -19,6 +19,7 @@ constexpr uint64_t ERR_NO_MORE = UINT64_MAX - 2;
 constexpr Capability CAP_HTTP_SERVICE = 1;
 constexpr Capability CAP_HTTP_RESPONSE = 2;
 constexpr Capability CAP_LOG = 3;
+constexpr Capability CAP_HTTP_REQUEST = 4;
 
 constexpr uint64_t HTTP_RESPONSE_MAX_WRITEV = 64;
 
@@ -63,7 +64,8 @@ struct ServiceStart {
 
 struct HttpInvocation {
     uint64_t abi_version;
-    HttpRequestView request;
+    Capability request;
+    HttpRequestView request_view;
     Capability response;
 };
 
@@ -82,7 +84,7 @@ struct HeaderArgs {
 // rax: return value
 //
 // HTTP service Accept uses rdx=pointer to HttpInvocation.
-// HTTP invocation request data is borrowed immutable memory described by HttpRequestView.
+// HTTP invocation request data is immutable memory backed by the request capability object.
 // HTTP response SetStatus uses rdx=status.
 // AddHeader uses rdx=pointer to HeaderArgs.
 // Write uses rdx=bytes, rcx=byte count.

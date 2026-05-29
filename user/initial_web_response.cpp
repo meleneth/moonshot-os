@@ -48,7 +48,7 @@ moonshot::ByteSpan query_param(moonshot::ByteSpan query, const char* name) {
 
 void handle_request(const moonshot::HttpInvocation& invocation) {
     const moonshot::Capability response = invocation.response;
-    const moonshot::HttpRequestView request = invocation.request;
+    const auto& request = invocation.request_view;
 
     const moonshot::ByteSpan foo = query_param(request.query, "foo");
     const moonshot::ByteSpan baz = query_param(request.query, "baz");
@@ -123,6 +123,7 @@ void run_lifecycle_negative_tests(moonshot::Capability service) {
     expect_rejected("write after finish", moonshot::http_response_write(response, "late\n"));
     expect_rejected("writev after finish", moonshot::http_response_writev(response, body, sizeof(body) / sizeof(body[0])));
     expect_rejected("double finish", moonshot::http_response_finish(response));
+    expect_rejected("request cap after finish", moonshot::cap_invoke(invocation.request, 0));
 
     moonshot::serial_write("HTTP lifecycle negative tests done\n");
     moonshot::exit(0);

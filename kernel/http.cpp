@@ -22,6 +22,15 @@ struct Request {
     bool valid;
 };
 
+struct HttpRequestObject {
+    uintptr_t user_mapping_base;
+    uintptr_t physical_page;
+    uint64_t mapping_size;
+    moonshot::HttpRequestView view;
+    bool active;
+    bool mapped;
+};
+
 enum class ResponseState {
     Inactive,
     HeadersOpen,
@@ -36,7 +45,14 @@ constexpr uint64_t USER_HTTP_REQUEST_PAGE = 0x0000000070001000ULL;
 constexpr uint64_t USER_HTTP_REQUEST_PAGE_SIZE = 4096;
 
 Request request{};
-bool request_page_mapped = false;
+HttpRequestObject request_object{
+    .user_mapping_base = USER_HTTP_REQUEST_PAGE,
+    .physical_page = 0,
+    .mapping_size = USER_HTTP_REQUEST_PAGE_SIZE,
+    .view = {},
+    .active = false,
+    .mapped = false,
+};
 bool invocation_accepted = false;
 ResponseState response_state = ResponseState::Inactive;
 bool response_status_set = false;
@@ -111,6 +127,62 @@ bool parse_request_line(const char* line) {
     return request.path.size != 0;
 }
 
+moonshot::HttpRequestView view_from_request(const Request& parsed) {
+    return moonshot::HttpRequestView{
+        .method = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(parsed.method.data), parsed.method.size),
+        .scheme = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(parsed.scheme.data), parsed.scheme.size),
+        .host = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(parsed.host.data), parsed.host.size),
+        .path = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(parsed.path.data), parsed.path.size),
+        .query = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(parsed.query.data), parsed.query.size),
+    };
+}
+
+bool span_inside_request_storage(moonshot::ByteSpan span) {
+    const uint64_t begin = reinterpret_cast<uint64_t>(span.data);
+    const uint64_t base = request_object.user_mapping_base;
+    if (span.size == 0) {
+        return begin >= base && begin <= base + request_object.mapping_size;
+    }
+    if (begin < base) {
+        return false;
+    }
+    if (span.size > UINT64_MAX - begin) {
+        return false;
+    }
+    return begin + span.size <= base + request_object.mapping_size;
+}
+
+bool request_view_inside_storage(moonshot::HttpRequestView view) {
+    return span_inside_request_storage(view.method)
+        && span_inside_request_storage(view.scheme)
+        && span_inside_request_storage(view.host)
+        && span_inside_request_storage(view.path)
+        && span_inside_request_storage(view.query);
+}
+
+void clear_request_object() {
+    request = Request{};
+    request_object.view = {};
+    request_object.active = false;
+}
+
+bool ensure_request_mapping() {
+    if (request_object.mapped) {
+        return true;
+    }
+
+    request_object.physical_page = mm::alloc_page();
+    mm::zero_page(request_object.physical_page);
+    mm::map_page(
+        request_object.user_mapping_base,
+        request_object.physical_page,
+        mm::PageFlags::user_data()
+    );
+    mm::mark_readonly(request_object.user_mapping_base, request_object.mapping_size);
+    request_object.mapped = true;
+    return true;
+}
+
 bool read_user_bytes(uint64_t ptr, uint64_t size) {
     return mm::user_range_readable(ptr, size);
 }
@@ -144,28 +216,41 @@ bool enqueue_request_line(const char* line, uint64_t size) {
         return false;
     }
 
-    request = Request{};
+    clear_request_object();
     invocation_accepted = false;
     reset_response_state();
 
-    if (size + 1 > USER_HTTP_REQUEST_PAGE_SIZE) {
+    if (size + 1 > request_object.mapping_size) {
+        serial::write("HTTP request view storage overflow\n");
         return false;
     }
 
-    if (!request_page_mapped) {
-        mm::map_range(USER_HTTP_REQUEST_PAGE, USER_HTTP_REQUEST_PAGE_SIZE, mm::PageFlags::user_data());
-        request_page_mapped = true;
+    if (!ensure_request_mapping()) {
+        serial::write("HTTP request mapping setup failure\n");
+        return false;
     }
 
-    mm::mark_writable(USER_HTTP_REQUEST_PAGE, size + 1);
-    auto* user_request_line = reinterpret_cast<char*>(USER_HTTP_REQUEST_PAGE);
+    mm::mark_writable(request_object.user_mapping_base, request_object.mapping_size);
+    auto* user_request_line = reinterpret_cast<char*>(request_object.user_mapping_base);
     for (uint64_t i = 0; i < size; ++i) {
         user_request_line[i] = line[i];
     }
     user_request_line[size] = '\0';
-    mm::mark_readonly(USER_HTTP_REQUEST_PAGE, size + 1);
+    mm::mark_readonly(request_object.user_mapping_base, request_object.mapping_size);
 
     request.valid = parse_request_line(user_request_line);
+    if (!request.valid) {
+        request_object.view = {};
+        return false;
+    }
+
+    request_object.view = view_from_request(request);
+    if (!request_view_inside_storage(request_object.view)) {
+        serial::write("HTTP request object contains out-of-storage view\n");
+        clear_request_object();
+        return false;
+    }
+    request_object.active = true;
     return request.valid;
 }
 
@@ -266,16 +351,6 @@ void wait_for_queued_request() {
     }
 }
 
-moonshot::HttpRequestView request_view() {
-    return moonshot::HttpRequestView{
-        .method = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(request.method.data), request.method.size),
-        .scheme = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(request.scheme.data), request.scheme.size),
-        .host = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(request.host.data), request.host.size),
-        .path = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(request.path.data), request.path.size),
-        .query = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(request.query.data), request.query.size),
-    };
-}
-
 uint64_t handle_service(uint64_t selector, uint64_t arg0) {
     if (static_cast<moonshot::HttpServiceOp>(selector) != moonshot::HttpServiceOp::Accept) {
         log_selector_violation("service", selector);
@@ -296,7 +371,12 @@ uint64_t handle_service(uint64_t selector, uint64_t arg0) {
 
     auto* invocation = reinterpret_cast<moonshot::HttpInvocation*>(arg0);
     invocation->abi_version = moonshot::ABI_VERSION;
-    invocation->request = request_view();
+    if (!request_object.active) {
+        log_lifecycle_violation("request object missing or inactive at accept");
+        return moonshot::ERR_INVALID;
+    }
+    invocation->request = moonshot::CAP_HTTP_REQUEST;
+    invocation->request_view = request_object.view;
     invocation->response = moonshot::CAP_HTTP_RESPONSE;
 
     invocation_accepted = true;
@@ -452,7 +532,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             log_lifecycle_violation("finish before status");
             return moonshot::ERR_INVALID;
         }
-        request = Request{};
+        clear_request_object();
         invocation_accepted = false;
         response_state = ResponseState::Finished;
         response_status_set = false;
@@ -461,6 +541,16 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
     }
 
     log_selector_violation("response", selector);
+    return moonshot::ERR_INVALID;
+}
+
+uint64_t handle_request(uint64_t selector) {
+    if (!request_object.active || !invocation_accepted) {
+        log_lifecycle_violation("stale or inactive request capability used");
+        return moonshot::ERR_INVALID;
+    }
+
+    log_selector_violation("request", selector);
     return moonshot::ERR_INVALID;
 }
 
@@ -495,6 +585,9 @@ uint64_t cap_invoke(
     }
     if (capability == moonshot::CAP_HTTP_RESPONSE) {
         return handle_response(selector, arg0, arg1);
+    }
+    if (capability == moonshot::CAP_HTTP_REQUEST) {
+        return handle_request(selector);
     }
     if (capability == moonshot::CAP_LOG) {
         if (selector != 1 || !read_user_bytes(arg0, arg1)) return moonshot::ERR_INVALID;
