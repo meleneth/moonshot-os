@@ -150,7 +150,7 @@ def main():
     parser.add_argument("--qemu-port", type=int, default=5555)
     parser.add_argument("--local-host", default="127.0.0.1")
     parser.add_argument("--local-port", type=int, default=5556)
-    parser.add_argument("--http-host", default="127.0.0.1")
+    parser.add_argument("--http-host", default="0.0.0.0")
     parser.add_argument("--http-port", type=int, default=9109)
     parser.add_argument("--inject-port", type=int, default=5557, help="UDP port for frames the bridge should forward to QEMU")
     parser.add_argument("--request-interval", type=float, default=1.0)
