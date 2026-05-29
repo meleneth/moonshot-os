@@ -25,11 +25,11 @@ enum class HttpServiceOp : uint64_t {
 };
 
 enum class HttpResponseOp : uint64_t {
-    SetStatus = 1,
-    AddHeader = 2,
-    Write = 3,
-    Finish = 4,
-    Writev = 5,
+    SetStatus = 0x100,
+    AddHeader = 0x101,
+    Write = 0x102,
+    Finish = 0x103,
+    Writev = 0x104,
 };
 
 struct ByteSpan {

@@ -70,12 +70,62 @@ void handle_request(const moonshot::HttpInvocation& invocation) {
     moonshot::http_response_finish(response);
 }
 
+#ifdef MOONSHOT_HTTP_LIFECYCLE_TEST
+void expect_rejected(const char* name, uint64_t result) {
+    moonshot::serial_write(name);
+    if (result == moonshot::OK) {
+        moonshot::serial_write(": FAIL accepted\n");
+    } else {
+        moonshot::serial_write(": PASS rejected\n");
+    }
+}
+
+void run_lifecycle_negative_tests(moonshot::Capability service) {
+    moonshot::serial_write("HTTP lifecycle negative tests begin\n");
+
+    moonshot::HttpInvocation invocation{};
+    const uint64_t accepted = moonshot::http_accept(service, invocation);
+    if (accepted != moonshot::OK || invocation.abi_version != moonshot::ABI_VERSION) {
+        moonshot::serial_write("HTTP lifecycle negative tests could not accept initial invocation\n");
+        moonshot::exit(2);
+    }
+
+    moonshot::HttpInvocation second{};
+    expect_rejected("accept twice without finishing", moonshot::http_accept(service, second));
+    expect_rejected("accept using response capability", moonshot::http_accept(invocation.response, second));
+
+    const moonshot::Capability response = invocation.response;
+    if (moonshot::http_response_set_status(response, 200) != moonshot::OK) {
+        moonshot::serial_write("HTTP lifecycle negative tests could not set status\n");
+        moonshot::exit(3);
+    }
+
+    moonshot::http_response_write(response, "body\n");
+    expect_rejected("add header after write", moonshot::http_response_add_header(response, "x-test", "late"));
+
+    if (moonshot::http_response_finish(response) != moonshot::OK) {
+        moonshot::serial_write("HTTP lifecycle negative tests could not finish response\n");
+        moonshot::exit(4);
+    }
+
+    expect_rejected("write after finish", moonshot::http_response_write(response, "late\n"));
+    expect_rejected("double finish", moonshot::http_response_finish(response));
+
+    moonshot::serial_write("HTTP lifecycle negative tests done\n");
+    moonshot::exit(0);
+}
+#endif
+
 } // namespace
 
 extern "C" void _start(moonshot::ServiceStart* start) {
     if (start == nullptr || start->abi_version != moonshot::ABI_VERSION) {
         moonshot::exit(1);
     }
+
+#ifdef MOONSHOT_HTTP_LIFECYCLE_TEST
+    run_lifecycle_negative_tests(start->http_service);
+#endif
 
     for (;;) {
         moonshot::HttpInvocation invocation{};

@@ -22,6 +22,13 @@ struct Request {
     bool valid;
 };
 
+enum class ResponseState {
+    Inactive,
+    HeadersOpen,
+    BodyOpen,
+    Finished,
+};
+
 constexpr uint64_t ERROR = UINT64_MAX;
 
 constexpr char REQUEST_LINE[] = "GET http://domain/page.html?foo=bar;baz=bam";
@@ -31,10 +38,8 @@ constexpr uint64_t USER_HTTP_REQUEST_PAGE_SIZE = 4096;
 Request request{};
 bool request_page_mapped = false;
 bool invocation_accepted = false;
-bool response_available = false;
-bool response_started = false;
-bool response_finished = false;
-bool response_body_started = false;
+ResponseState response_state = ResponseState::Inactive;
+bool response_status_set = false;
 bool line_discarding = false;
 bool saw_carriage_return = false;
 uint32_t last_reported_input_dropped = 0;
@@ -111,10 +116,26 @@ bool read_user_bytes(uint64_t ptr, uint64_t size) {
 }
 
 void reset_response_state() {
-    response_available = false;
-    response_started = false;
-    response_finished = false;
-    response_body_started = false;
+    response_state = ResponseState::Inactive;
+    response_status_set = false;
+}
+
+bool response_cap_valid() {
+    return response_state == ResponseState::HeadersOpen || response_state == ResponseState::BodyOpen;
+}
+
+void log_lifecycle_violation(const char* message) {
+    serial::write("HTTP lifecycle violation: ");
+    serial::write(message);
+    serial::write("\n");
+}
+
+void log_selector_violation(const char* capability, uint64_t selector) {
+    serial::write("HTTP lifecycle violation: invalid ");
+    serial::write(capability);
+    serial::write(" selector ");
+    serial::write_hex(selector);
+    serial::write("\n");
 }
 
 bool enqueue_request_line(const char* line, uint64_t size) {
@@ -257,13 +278,19 @@ moonshot::HttpRequestView request_view() {
 
 uint64_t handle_service(uint64_t selector, uint64_t arg0) {
     if (static_cast<moonshot::HttpServiceOp>(selector) != moonshot::HttpServiceOp::Accept) {
+        log_selector_violation("service", selector);
         return moonshot::ERR_INVALID;
     }
-    wait_for_queued_request();
+
     if (invocation_accepted) {
+        log_lifecycle_violation("accept while previous invocation is active");
         return moonshot::ERR_NO_MORE;
     }
+
+    wait_for_queued_request();
+
     if (!mm::user_range_writable(arg0, sizeof(moonshot::HttpInvocation))) {
+        log_lifecycle_violation("accept with unwritable invocation pointer");
         return moonshot::ERR_INVALID;
     }
 
@@ -273,10 +300,8 @@ uint64_t handle_service(uint64_t selector, uint64_t arg0) {
     invocation->response = moonshot::CAP_HTTP_RESPONSE;
 
     invocation_accepted = true;
-    response_available = true;
-    response_started = false;
-    response_finished = false;
-    response_body_started = false;
+    response_state = ResponseState::HeadersOpen;
+    response_status_set = false;
 
     serial::write("HTTP service accepted queued invocation\n");
     return moonshot::OK;
@@ -301,54 +326,104 @@ bool checked_span_array_size(uint64_t count, uint64_t* size) {
 }
 
 void start_response_body_if_needed() {
-    if (!response_body_started) {
+    if (response_state == ResponseState::HeadersOpen) {
         serial::write("\n");
-        response_body_started = true;
+        response_state = ResponseState::BodyOpen;
     }
 }
 
 uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
-    if (!response_available || response_finished) return moonshot::ERR_INVALID;
+    if (!response_cap_valid()) {
+        if (response_state == ResponseState::Finished) {
+            log_lifecycle_violation("response operation after finish");
+        } else {
+            log_lifecycle_violation("response operation without active invocation");
+        }
+        return moonshot::ERR_INVALID;
+    }
 
     switch (static_cast<moonshot::HttpResponseOp>(selector)) {
     case moonshot::HttpResponseOp::SetStatus:
-        if (response_started) return moonshot::ERR_INVALID;
-        response_started = true;
-        response_body_started = false;
+        if (response_state != ResponseState::HeadersOpen) {
+            log_lifecycle_violation("set status after body write");
+            return moonshot::ERR_INVALID;
+        }
+        if (response_status_set) {
+            log_lifecycle_violation("set status more than once");
+            return moonshot::ERR_INVALID;
+        }
+        response_status_set = true;
         write_status(arg0);
-        return 0;
+        return moonshot::OK;
     case moonshot::HttpResponseOp::AddHeader: {
-        if (!response_started) return moonshot::ERR_INVALID;
-        if (!read_user_bytes(arg0, sizeof(moonshot::HeaderArgs))) return moonshot::ERR_INVALID;
+        if (response_state != ResponseState::HeadersOpen) {
+            log_lifecycle_violation("add header after body write");
+            return moonshot::ERR_INVALID;
+        }
+        if (!response_status_set) {
+            log_lifecycle_violation("add header before status");
+            return moonshot::ERR_INVALID;
+        }
+        if (!read_user_bytes(arg0, sizeof(moonshot::HeaderArgs))) {
+            log_lifecycle_violation("add header with unreadable header args");
+            return moonshot::ERR_INVALID;
+        }
         auto* args = reinterpret_cast<const moonshot::HeaderArgs*>(arg0);
-        if (!read_user_bytes(reinterpret_cast<uint64_t>(args->name.data), args->name.size)) return moonshot::ERR_INVALID;
-        if (!read_user_bytes(reinterpret_cast<uint64_t>(args->value.data), args->value.size)) return moonshot::ERR_INVALID;
+        if (!read_user_bytes(reinterpret_cast<uint64_t>(args->name.data), args->name.size)) {
+            log_lifecycle_violation("add header with unreadable name");
+            return moonshot::ERR_INVALID;
+        }
+        if (!read_user_bytes(reinterpret_cast<uint64_t>(args->value.data), args->value.size)) {
+            log_lifecycle_violation("add header with unreadable value");
+            return moonshot::ERR_INVALID;
+        }
         serial::write(reinterpret_cast<const char*>(args->name.data), args->name.size);
         serial::write(": ");
         serial::write(reinterpret_cast<const char*>(args->value.data), args->value.size);
         serial::write("\n");
-        return 0;
+        return moonshot::OK;
     }
     case moonshot::HttpResponseOp::Write:
-        if (!response_started) return moonshot::ERR_INVALID;
-        if (!read_user_bytes(arg0, arg1)) return moonshot::ERR_INVALID;
+        if (!response_status_set) {
+            log_lifecycle_violation("write before status");
+            return moonshot::ERR_INVALID;
+        }
+        if (!read_user_bytes(arg0, arg1)) {
+            log_lifecycle_violation("write with unreadable body bytes");
+            return moonshot::ERR_INVALID;
+        }
         start_response_body_if_needed();
         serial::write(reinterpret_cast<const char*>(arg0), static_cast<size_t>(arg1));
         return arg1;
     case moonshot::HttpResponseOp::Writev: {
-        if (!response_started) return moonshot::ERR_INVALID;
+        if (!response_status_set) {
+            log_lifecycle_violation("writev before status");
+            return moonshot::ERR_INVALID;
+        }
 
         uint64_t vector_size = 0;
-        if (!checked_span_array_size(arg1, &vector_size)) return moonshot::ERR_INVALID;
-        if (!read_user_bytes(arg0, vector_size)) return moonshot::ERR_INVALID;
+        if (!checked_span_array_size(arg1, &vector_size)) {
+            log_lifecycle_violation("writev span array size overflow");
+            return moonshot::ERR_INVALID;
+        }
+        if (!read_user_bytes(arg0, vector_size)) {
+            log_lifecycle_violation("writev with unreadable span array");
+            return moonshot::ERR_INVALID;
+        }
 
         auto* spans = reinterpret_cast<const moonshot::ByteSpan*>(arg0);
         uint64_t total = 0;
         for (uint64_t i = 0; i < arg1; ++i) {
             const moonshot::ByteSpan span = spans[i];
             const uint64_t data = reinterpret_cast<uint64_t>(span.data);
-            if (!read_user_bytes(data, span.size)) return moonshot::ERR_INVALID;
-            if (span.size > UINT64_MAX - total) return moonshot::ERR_INVALID;
+            if (!read_user_bytes(data, span.size)) {
+                log_lifecycle_violation("writev with unreadable span bytes");
+                return moonshot::ERR_INVALID;
+            }
+            if (span.size > UINT64_MAX - total) {
+                log_lifecycle_violation("writev byte count overflow");
+                return moonshot::ERR_INVALID;
+            }
             total += span.size;
         }
 
@@ -360,15 +435,19 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         return total;
     }
     case moonshot::HttpResponseOp::Finish:
-        if (!response_started) return moonshot::ERR_INVALID;
+        if (!response_status_set) {
+            log_lifecycle_violation("finish before status");
+            return moonshot::ERR_INVALID;
+        }
         request = Request{};
         invocation_accepted = false;
-        response_finished = true;
-        response_available = false;
+        response_state = ResponseState::Finished;
+        response_status_set = false;
         serial::write("HTTP response finished; returning to accept loop\n");
-        return 0;
+        return moonshot::OK;
     }
 
+    log_selector_violation("response", selector);
     return moonshot::ERR_INVALID;
 }
 
@@ -410,6 +489,9 @@ uint64_t cap_invoke(
         return arg1;
     }
 
+    serial::write("HTTP lifecycle violation: unknown capability ");
+    serial::write_hex(capability);
+    serial::write("\n");
     return ERROR;
 }
 
