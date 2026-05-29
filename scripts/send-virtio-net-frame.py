@@ -20,7 +20,7 @@ def main():
     parser.add_argument("--qemu-host", default="127.0.0.1")
     parser.add_argument("--qemu-port", type=int, default=5555)
     parser.add_argument("--local-host", default="127.0.0.1")
-    parser.add_argument("--local-port", type=int, default=5556)
+    parser.add_argument("--local-port", type=int, default=5556, help="use 0 for an ephemeral source port")
     parser.add_argument("--dst", type=parse_mac, default=parse_mac("ff:ff:ff:ff:ff:ff"))
     parser.add_argument("--src", type=parse_mac, default=parse_mac("02:4d:53:52:58:01"))
     parser.add_argument("--ethertype", type=lambda value: int(value, 0), default=0x88B6)

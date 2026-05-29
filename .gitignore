@@ -9,3 +9,4 @@ iso_root/EFI/BOOT/*.EFI
 third_party/limine/*
 !third_party/limine/.gitkeep
 kernel/limine.h
+scripts/__pycache__

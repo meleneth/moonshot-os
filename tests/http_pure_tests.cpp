@@ -3,6 +3,7 @@
 #include "http_ingress.hpp"
 #include "http_lifecycle.hpp"
 #include "http_parse.hpp"
+#include "metrics.hpp"
 #include "ring_buffer.hpp"
 
 #include <array>
@@ -175,4 +176,30 @@ TEST_CASE("RingBuffer pushes, pops, and reports overflow") {
     REQUIRE(ring.pop(&out));
     CHECK(out == 'c');
     CHECK_FALSE(ring.pop(&out));
+}
+
+TEST_CASE("Metrics frame payload is little-endian and explicit") {
+    metrics::increment(metrics::Counter::VirtioRxFramesTotal);
+    metrics::increment(metrics::Counter::VirtioRxFramesTotal);
+    metrics::increment(metrics::Counter::HttpIngressAcceptedTotal);
+
+    std::array<uint8_t, 8 + metrics::MAX_ENTRIES * 12> payload{};
+    const size_t size = metrics::write_frame_payload(payload.data(), payload.size());
+
+    REQUIRE(size == payload.size());
+    CHECK(payload[0] == 'M');
+    CHECK(payload[1] == 'S');
+    CHECK(payload[2] == 'M');
+    CHECK(payload[3] == 'T');
+    CHECK(payload[4] == 1);
+    CHECK(payload[5] == 0);
+    CHECK(payload[6] == metrics::MAX_ENTRIES);
+    CHECK(payload[7] == 0);
+
+    CHECK(payload[8] == static_cast<uint8_t>(metrics::Counter::VirtioRxFramesTotal));
+    CHECK(payload[12] == 2);
+
+    constexpr size_t fourth_entry = 8 + 3 * 12;
+    CHECK(payload[fourth_entry] == static_cast<uint8_t>(metrics::Counter::HttpIngressAcceptedTotal));
+    CHECK(payload[fourth_entry + 4] == 1);
 }

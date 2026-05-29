@@ -32,7 +32,7 @@ ifeq ($(MOONSHOT_HTTP_LIFECYCLE_TEST),1)
 USER_CXXFLAGS += -DMOONSHOT_HTTP_LIFECYCLE_TEST
 endif
 
-.PHONY: all iso run run-net-rx run-uefi test clean check-limine
+.PHONY: all iso run run-net-rx run-metrics run-uefi test clean check-limine
 
 all: $(ISO)
 
@@ -113,6 +113,9 @@ run: $(ISO)
 
 run-net-rx:
 	$(MAKE) run QEMU_NETDEV=socket,id=net0,udp=127.0.0.1:5556,localaddr=127.0.0.1:5555
+
+run-metrics:
+	scripts/moonshot_metrics_bridge.py
 
 run-uefi: $(ISO)
 	qemu-system-x86_64 \

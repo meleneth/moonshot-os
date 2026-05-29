@@ -2,6 +2,7 @@
 
 #include "arch/x86_64.hpp"
 #include "http.hpp"
+#include "metrics.hpp"
 #include "mm/physical_allocator.hpp"
 #include "pci.hpp"
 #include "serial.hpp"
@@ -44,6 +45,8 @@ constexpr uint16_t TX_PAYLOAD_DESC = 1;
 constexpr uint32_t FRAME_BUFFER_SIZE = 2048;
 constexpr uint16_t ETH_HEADER_SIZE = 14;
 constexpr uint16_t MOONSHOT_HTTP_ETHERTYPE = 0x88b6;
+constexpr uint16_t MOONSHOT_METRICS_ETHERTYPE = 0x88b7;
+constexpr uint16_t MOONSHOT_METRICS_REQUEST_ETHERTYPE = 0x88b8;
 constexpr uint64_t PAGE_SIZE = 4096;
 
 struct [[gnu::packed]] VirtqDesc {
@@ -106,6 +109,7 @@ struct DriverState {
     VirtioNetHdr* tx_header = nullptr;
     mm::PhysAddr tx_payload_phys = 0;
     uint8_t* tx_payload = nullptr;
+    bool tx_in_flight = false;
 };
 
 DriverState net;
@@ -261,6 +265,15 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
     }
 
     const uint16_t ethertype = static_cast<uint16_t>((frame[12] << 8) | frame[13]);
+    if (ethertype == MOONSHOT_HTTP_ETHERTYPE || ethertype == MOONSHOT_METRICS_REQUEST_ETHERTYPE) {
+        metrics::increment(metrics::Counter::CustomEthertypeFramesTotal);
+    }
+
+    if (ethertype == MOONSHOT_METRICS_REQUEST_ETHERTYPE) {
+        virtio_net::send_metrics_frame();
+        return;
+    }
+
     if (ethertype != MOONSHOT_HTTP_ETHERTYPE) {
         return;
     }
@@ -279,14 +292,21 @@ void poll_tx_complete() {
         serial::write(" len ");
         serial::write_hex(used.len);
         serial::write("\n");
+        if (used.id == TX_HEADER_DESC) {
+            net.tx_in_flight = false;
+        }
         tx.last_used_idx = static_cast<uint16_t>(tx.last_used_idx + 1);
     }
 }
 
-void send_dummy_broadcast() {
+bool ensure_tx_buffers() {
     if (net.tx.size < 2) {
         serial::write("virtio-net TX queue too small\n");
-        return;
+        return false;
+    }
+
+    if (net.tx_header != nullptr && net.tx_payload != nullptr) {
+        return true;
     }
 
     net.tx_header_phys = mm::alloc_page();
@@ -295,31 +315,67 @@ void send_dummy_broadcast() {
     net.tx_payload_phys = mm::alloc_page();
     mm::zero_page(net.tx_payload_phys);
     net.tx_payload = static_cast<uint8_t*>(mm::phys_to_virt(net.tx_payload_phys));
+    return true;
+}
 
-    uint8_t frame[60]{};
-    for (uint8_t i = 0; i < 6; ++i) frame[i] = 0xff;
+bool send_ethernet_frame(uint16_t ethertype, const uint8_t* payload, uint32_t payload_size) {
+    if (!ensure_tx_buffers()) {
+        return false;
+    }
+
+    poll_tx_complete();
+    if (net.tx_in_flight) {
+        serial::write("virtio-net TX busy; dropping frame\n");
+        return false;
+    }
+
+    constexpr uint32_t MIN_ETHERNET_FRAME_SIZE = 60;
+    if (payload_size > FRAME_BUFFER_SIZE - ETH_HEADER_SIZE) {
+        serial::write("virtio-net TX payload too large\n");
+        return false;
+    }
+
+    uint32_t frame_size = ETH_HEADER_SIZE + payload_size;
+    if (frame_size < MIN_ETHERNET_FRAME_SIZE) {
+        frame_size = MIN_ETHERNET_FRAME_SIZE;
+    }
+
+    for (uint32_t i = 0; i < frame_size; ++i) {
+        net.tx_payload[i] = 0;
+    }
+    for (uint8_t i = 0; i < 6; ++i) net.tx_payload[i] = 0xff;
     const uint8_t fallback_src[6] = {0x02, 0x4d, 0x53, 0x00, 0x00, 0x01};
-    memcpy_local(frame + 6, net.has_mac ? net.mac : fallback_src, 6);
-    frame[12] = 0x88;
-    frame[13] = 0xb5;
-    frame[14] = 'M';
-    frame[15] = 'S';
-    memcpy_local(net.tx_payload, frame, sizeof(frame));
+    memcpy_local(net.tx_payload + 6, net.has_mac ? net.mac : fallback_src, 6);
+    net.tx_payload[12] = static_cast<uint8_t>((ethertype >> 8) & 0xff);
+    net.tx_payload[13] = static_cast<uint8_t>(ethertype & 0xff);
+    if (payload_size > 0) {
+        memcpy_local(net.tx_payload + ETH_HEADER_SIZE, payload, payload_size);
+    }
 
     net.tx.desc[TX_HEADER_DESC].addr = net.tx_header_phys;
     net.tx.desc[TX_HEADER_DESC].len = sizeof(VirtioNetHdr);
     net.tx.desc[TX_HEADER_DESC].flags = VIRTQ_DESC_F_NEXT;
     net.tx.desc[TX_HEADER_DESC].next = TX_PAYLOAD_DESC;
     net.tx.desc[TX_PAYLOAD_DESC].addr = net.tx_payload_phys;
-    net.tx.desc[TX_PAYLOAD_DESC].len = sizeof(frame);
+    net.tx.desc[TX_PAYLOAD_DESC].len = frame_size;
     net.tx.desc[TX_PAYLOAD_DESC].flags = 0;
     net.tx.desc[TX_PAYLOAD_DESC].next = 0;
 
     net.tx.avail->ring[net.tx.avail->idx % net.tx.size] = TX_HEADER_DESC;
     net.tx.avail->idx = static_cast<uint16_t>(net.tx.avail->idx + 1);
+    net.tx_in_flight = true;
     io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_TX);
-    serial::write("virtio-net TX submitted broadcast ethertype 0x88b5\n");
+    metrics::increment(metrics::Counter::VirtioTxFramesTotal);
+    serial::write("virtio-net TX submitted ethertype ");
+    serial::write_hex(ethertype);
+    serial::write("\n");
     poll_tx_complete();
+    return true;
+}
+
+void send_dummy_broadcast() {
+    const uint8_t payload[] = {'M', 'S'};
+    send_ethernet_frame(0x88b5, payload, sizeof(payload));
 }
 
 } // namespace
@@ -391,6 +447,7 @@ void poll_rx() {
     while (rx.last_used_idx != rx.used->idx) {
         const VirtqUsedElem& used = rx.used->ring[rx.last_used_idx % rx.size];
         if (used.id < RX_BUFFER_COUNT && used.len >= sizeof(VirtioNetHdr)) {
+            metrics::increment(metrics::Counter::VirtioRxFramesTotal);
             dispatch_rx_frame(net.rx_buffers[used.id].virt + sizeof(VirtioNetHdr), used.len - sizeof(VirtioNetHdr));
             submit_rx_buffer(static_cast<uint16_t>(used.id));
             io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_RX);
@@ -405,6 +462,19 @@ void poll_rx() {
     }
 
     poll_tx_complete();
+}
+
+void send_metrics_frame() {
+    if (!net.ready) return;
+
+    uint8_t payload[8 + metrics::MAX_ENTRIES * 12]{};
+    const size_t payload_size = metrics::write_frame_payload(payload, sizeof(payload));
+    if (payload_size == 0) {
+        serial::write("metrics payload serialization failed\n");
+        return;
+    }
+
+    send_ethernet_frame(MOONSHOT_METRICS_ETHERTYPE, payload, static_cast<uint32_t>(payload_size));
 }
 
 } // namespace virtio_net

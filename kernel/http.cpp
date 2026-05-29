@@ -3,6 +3,7 @@
 #include "http_ingress.hpp"
 #include "http_lifecycle.hpp"
 #include "http_parse.hpp"
+#include "metrics.hpp"
 #include "mm/paging.hpp"
 #include "serial.hpp"
 #include "virtio_net.hpp"
@@ -125,12 +126,14 @@ bool response_cap_valid() {
 }
 
 void log_lifecycle_violation(const char* message) {
+    metrics::increment(metrics::Counter::LifecycleRejectsTotal);
     serial::write("HTTP lifecycle violation: ");
     serial::write(message);
     serial::write("\n");
 }
 
 void log_selector_violation(const char* capability, uint64_t selector) {
+    metrics::increment(metrics::Counter::LifecycleRejectsTotal);
     serial::write("HTTP lifecycle violation: invalid ");
     serial::write(capability);
     serial::write(" selector ");
@@ -140,6 +143,7 @@ void log_selector_violation(const char* capability, uint64_t selector) {
 
 bool enqueue_request_line(const char* line, uint64_t size) {
     if (request.valid) {
+        metrics::increment(metrics::Counter::RequestStorageRejectsTotal);
         serial::write("HTTP request queue full; dropping request line\n");
         return false;
     }
@@ -149,6 +153,7 @@ bool enqueue_request_line(const char* line, uint64_t size) {
     reset_response_state();
 
     if (size + 1 > request_object.mapping_size) {
+        metrics::increment(metrics::Counter::RequestStorageRejectsTotal);
         serial::write("HTTP request view storage overflow\n");
         return false;
     }
@@ -172,6 +177,7 @@ bool enqueue_request_line(const char* line, uint64_t size) {
         &request
     );
     if (!request.valid) {
+        metrics::increment(metrics::Counter::HttpParseFailedTotal);
         request_object.view = {};
         return false;
     }
@@ -192,6 +198,7 @@ bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::Htt
         http_ingress::validate_request_line_submission(bytes, size, invocation_accepted, request.valid);
 
     if (validation.result == http_ingress::SubmitResult::Empty) {
+        metrics::increment(metrics::Counter::RequestStorageRejectsTotal);
         serial::write("HTTP ");
         serial::write(source_name);
         serial::write(" ingress rejected empty request line\n");
@@ -199,6 +206,7 @@ bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::Htt
     }
 
     if (validation.result == http_ingress::SubmitResult::Oversized) {
+        metrics::increment(metrics::Counter::RequestStorageRejectsTotal);
         serial::write("HTTP ");
         serial::write(source_name);
         serial::write(" ingress rejected oversized request line\n");
@@ -206,6 +214,7 @@ bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::Htt
     }
 
     if (validation.result == http_ingress::SubmitResult::NonAscii) {
+        metrics::increment(metrics::Counter::RequestStorageRejectsTotal);
         serial::write("HTTP ");
         serial::write(source_name);
         serial::write(" ingress rejected non-ASCII request line\n");
@@ -213,6 +222,7 @@ bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::Htt
     }
 
     if (validation.result == http_ingress::SubmitResult::ActiveInvocation) {
+        metrics::increment(metrics::Counter::RequestStorageRejectsTotal);
         serial::write("HTTP ");
         serial::write(source_name);
         serial::write(" ingress dropped request line; invocation active\n");
@@ -220,6 +230,7 @@ bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::Htt
     }
 
     if (validation.result == http_ingress::SubmitResult::PendingFull) {
+        metrics::increment(metrics::Counter::RequestStorageRejectsTotal);
         serial::write("HTTP ");
         serial::write(source_name);
         serial::write(" ingress dropped request line; pending slot full\n");
@@ -242,6 +253,7 @@ bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::Htt
     serial::write("HTTP ");
     serial::write(source_name);
     serial::write(" ingress accepted; queued HTTP invocation\n");
+    metrics::increment(metrics::Counter::HttpIngressAcceptedTotal);
     return true;
 }
 
@@ -365,6 +377,7 @@ uint64_t handle_service(uint64_t selector, uint64_t arg0) {
 
     invocation_accepted = true;
     response_lifecycle.begin_invocation();
+    metrics::increment(metrics::Counter::InvocationsAcceptedTotal);
 
     serial::write("HTTP service accepted queued invocation\n");
     return moonshot::OK;
@@ -456,6 +469,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         serial::write(reinterpret_cast<const char*>(arg0), static_cast<size_t>(arg1));
         return arg1;
     case moonshot::HttpResponseOp::Writev: {
+        metrics::increment(metrics::Counter::WritevCallsTotal);
         if (!response_lifecycle.status_set()) {
             log_lifecycle_violation("writev before status");
             return moonshot::ERR_INVALID;
@@ -521,6 +535,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         }
         clear_request_object();
         invocation_accepted = false;
+        metrics::increment(metrics::Counter::ResponsesFinishedTotal);
         serial::write("HTTP response finished; returning to accept loop\n");
         return moonshot::OK;
     }
