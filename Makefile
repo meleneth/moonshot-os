@@ -88,6 +88,8 @@ run: $(ISO)
 	qemu-system-x86_64 \
 		-M q35 \
 		-cdrom $(ISO) \
+		-netdev user,id=net0 \
+		-device virtio-net-pci,netdev=net0,disable-modern=on \
 		-display none \
 		-serial stdio \
 		-no-reboot \
@@ -103,6 +105,8 @@ run-uefi: $(ISO)
 		-M q35 \
 		-bios /usr/share/OVMF/OVMF_CODE.fd \
 		-cdrom $(ISO) \
+		-netdev user,id=net0 \
+		-device virtio-net-pci,netdev=net0,disable-modern=on \
 		-display none \
 		-serial stdio \
 		-no-reboot \

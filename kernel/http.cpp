@@ -2,6 +2,7 @@
 
 #include "mm/paging.hpp"
 #include "serial.hpp"
+#include "virtio_net.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -344,6 +345,7 @@ void pump_serial_ingress() {
 void wait_for_queued_request() {
     serial::write("waiting for HTTP invocation\n");
     while (!request.valid) {
+        virtio_net::poll_rx();
         pump_serial_ingress();
         if (!request.valid) {
             asm volatile("sti; hlt" ::: "memory");

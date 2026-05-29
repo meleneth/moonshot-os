@@ -6,6 +6,7 @@
 #include "moonshot_abi.hpp"
 #include "panic.hpp"
 #include "serial.hpp"
+#include "virtio_net.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -141,6 +142,7 @@ extern "C" void kmain() {
         mm::allocator_region_end() - mm::allocator_region_start()
     );
     arch::x86_64::init_cpu_tables();
+    virtio_net::init();
     arch::x86_64::enable_irq(4);
     serial::enable_receive_interrupts();
 

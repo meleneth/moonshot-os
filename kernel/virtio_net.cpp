@@ -1,0 +1,392 @@
+#include "virtio_net.hpp"
+
+#include "arch/x86_64.hpp"
+#include "mm/physical_allocator.hpp"
+#include "pci.hpp"
+#include "serial.hpp"
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace {
+
+constexpr uint16_t PCI_COMMAND = 0x04;
+constexpr uint16_t PCI_BAR0 = 0x10;
+constexpr uint16_t PCI_COMMAND_IO = 1u << 0;
+constexpr uint16_t PCI_COMMAND_BUS_MASTER = 1u << 2;
+
+constexpr uint16_t VIRTIO_DEVICE_FEATURES = 0x00;
+constexpr uint16_t VIRTIO_GUEST_FEATURES = 0x04;
+constexpr uint16_t VIRTIO_QUEUE_PFN = 0x08;
+constexpr uint16_t VIRTIO_QUEUE_NUM = 0x0c;
+constexpr uint16_t VIRTIO_QUEUE_SEL = 0x0e;
+constexpr uint16_t VIRTIO_QUEUE_NOTIFY = 0x10;
+constexpr uint16_t VIRTIO_DEVICE_STATUS = 0x12;
+constexpr uint16_t VIRTIO_CONFIG = 0x14;
+
+constexpr uint8_t STATUS_ACKNOWLEDGE = 1;
+constexpr uint8_t STATUS_DRIVER = 2;
+constexpr uint8_t STATUS_DRIVER_OK = 4;
+constexpr uint8_t STATUS_FEATURES_OK = 8;
+constexpr uint8_t STATUS_FAILED = 128;
+
+constexpr uint32_t VIRTIO_NET_F_MAC = 1u << 5;
+constexpr uint16_t VIRTQ_DESC_F_NEXT = 1;
+constexpr uint16_t VIRTQ_DESC_F_WRITE = 2;
+constexpr uint16_t VIRTQ_AVAIL_F_NO_INTERRUPT = 1;
+
+constexpr uint16_t QUEUE_RX = 0;
+constexpr uint16_t QUEUE_TX = 1;
+constexpr uint16_t RX_BUFFER_COUNT = 8;
+constexpr uint16_t TX_HEADER_DESC = 0;
+constexpr uint16_t TX_PAYLOAD_DESC = 1;
+constexpr uint32_t FRAME_BUFFER_SIZE = 2048;
+constexpr uint16_t ETH_HEADER_SIZE = 14;
+constexpr uint64_t PAGE_SIZE = 4096;
+
+struct [[gnu::packed]] VirtqDesc {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+};
+
+struct [[gnu::packed]] VirtqAvail {
+    uint16_t flags;
+    uint16_t idx;
+    uint16_t ring[];
+};
+
+struct [[gnu::packed]] VirtqUsedElem {
+    uint32_t id;
+    uint32_t len;
+};
+
+struct [[gnu::packed]] VirtqUsed {
+    uint16_t flags;
+    uint16_t idx;
+    VirtqUsedElem ring[];
+};
+
+struct [[gnu::packed]] VirtioNetHdr {
+    uint8_t flags;
+    uint8_t gso_type;
+    uint16_t hdr_len;
+    uint16_t gso_size;
+    uint16_t csum_start;
+    uint16_t csum_offset;
+};
+
+struct VirtQueue {
+    uint16_t index = 0;
+    uint16_t size = 0;
+    uint16_t last_used_idx = 0;
+    mm::PhysAddr phys = 0;
+    VirtqDesc* desc = nullptr;
+    VirtqAvail* avail = nullptr;
+    VirtqUsed* used = nullptr;
+};
+
+struct RxBuffer {
+    mm::PhysAddr phys = 0;
+    uint8_t* virt = nullptr;
+};
+
+struct DriverState {
+    bool ready = false;
+    uint16_t io_base = 0;
+    uint8_t mac[6]{};
+    bool has_mac = false;
+    VirtQueue rx{};
+    VirtQueue tx{};
+    RxBuffer rx_buffers[RX_BUFFER_COUNT]{};
+    mm::PhysAddr tx_header_phys = 0;
+    VirtioNetHdr* tx_header = nullptr;
+    mm::PhysAddr tx_payload_phys = 0;
+    uint8_t* tx_payload = nullptr;
+};
+
+DriverState net;
+
+uint64_t align_up(uint64_t value, uint64_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+void memcpy_local(void* dest, const void* src, size_t size) {
+    auto* d = static_cast<uint8_t*>(dest);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < size; ++i) d[i] = s[i];
+}
+
+uint8_t io_read8(uint16_t offset) {
+    return arch::x86_64::inb(static_cast<uint16_t>(net.io_base + offset));
+}
+
+uint16_t io_read16(uint16_t offset) {
+    return arch::x86_64::inw(static_cast<uint16_t>(net.io_base + offset));
+}
+
+uint32_t io_read32(uint16_t offset) {
+    return arch::x86_64::inl(static_cast<uint16_t>(net.io_base + offset));
+}
+
+void io_write8(uint16_t offset, uint8_t value) {
+    arch::x86_64::outb(static_cast<uint16_t>(net.io_base + offset), value);
+}
+
+void io_write16(uint16_t offset, uint16_t value) {
+    arch::x86_64::outw(static_cast<uint16_t>(net.io_base + offset), value);
+}
+
+void io_write32(uint16_t offset, uint32_t value) {
+    arch::x86_64::outl(static_cast<uint16_t>(net.io_base + offset), value);
+}
+
+mm::PhysAddr alloc_contiguous_pages(uint32_t count) {
+    const mm::PhysAddr first = mm::alloc_page();
+    mm::zero_page(first);
+    mm::PhysAddr previous = first;
+
+    for (uint32_t i = 1; i < count; ++i) {
+        const mm::PhysAddr page = mm::alloc_page();
+        if (page != previous + PAGE_SIZE) {
+            serial::write("virtio-net contiguous allocation failed\n");
+            io_write8(VIRTIO_DEVICE_STATUS, STATUS_FAILED);
+            return 0;
+        }
+        mm::zero_page(page);
+        previous = page;
+    }
+
+    return first;
+}
+
+bool setup_queue(VirtQueue* queue, uint16_t index) {
+    io_write16(VIRTIO_QUEUE_SEL, index);
+    const uint16_t size = io_read16(VIRTIO_QUEUE_NUM);
+    if (size == 0) {
+        serial::write("virtio-net queue missing ");
+        serial::write_hex(index);
+        serial::write("\n");
+        return false;
+    }
+
+    const uint64_t desc_size = sizeof(VirtqDesc) * size;
+    const uint64_t avail_size = sizeof(uint16_t) * (3 + size);
+    const uint64_t used_offset = align_up(desc_size + avail_size, PAGE_SIZE);
+    const uint64_t total_size = used_offset + sizeof(uint16_t) * 3 + sizeof(VirtqUsedElem) * size;
+    const uint32_t pages = static_cast<uint32_t>((total_size + PAGE_SIZE - 1) / PAGE_SIZE);
+    const mm::PhysAddr phys = alloc_contiguous_pages(pages);
+    if (phys == 0) return false;
+
+    auto* base = static_cast<uint8_t*>(mm::phys_to_virt(phys));
+    queue->index = index;
+    queue->size = size;
+    queue->last_used_idx = 0;
+    queue->phys = phys;
+    queue->desc = reinterpret_cast<VirtqDesc*>(base);
+    queue->avail = reinterpret_cast<VirtqAvail*>(base + desc_size);
+    queue->used = reinterpret_cast<VirtqUsed*>(base + used_offset);
+    queue->avail->flags = VIRTQ_AVAIL_F_NO_INTERRUPT;
+
+    io_write32(VIRTIO_QUEUE_PFN, static_cast<uint32_t>(phys >> 12));
+
+    serial::write("virtio-net virtqueue ");
+    serial::write_hex(index);
+    serial::write(" ready size ");
+    serial::write_hex(size);
+    serial::write(" phys ");
+    serial::write_hex(phys);
+    serial::write("\n");
+    return true;
+}
+
+void submit_rx_buffer(uint16_t desc_id) {
+    VirtQueue& rx = net.rx;
+    rx.desc[desc_id].addr = net.rx_buffers[desc_id].phys;
+    rx.desc[desc_id].len = FRAME_BUFFER_SIZE;
+    rx.desc[desc_id].flags = VIRTQ_DESC_F_WRITE;
+    rx.desc[desc_id].next = 0;
+    rx.avail->ring[rx.avail->idx % rx.size] = desc_id;
+    rx.avail->idx = static_cast<uint16_t>(rx.avail->idx + 1);
+}
+
+bool setup_rx_buffers() {
+    if (net.rx.size < RX_BUFFER_COUNT) {
+        serial::write("virtio-net RX queue too small\n");
+        return false;
+    }
+
+    for (uint16_t i = 0; i < RX_BUFFER_COUNT; ++i) {
+        net.rx_buffers[i].phys = mm::alloc_page();
+        mm::zero_page(net.rx_buffers[i].phys);
+        net.rx_buffers[i].virt = static_cast<uint8_t*>(mm::phys_to_virt(net.rx_buffers[i].phys));
+        submit_rx_buffer(i);
+    }
+    io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_RX);
+    serial::write("virtio-net RX buffers submitted\n");
+    return true;
+}
+
+void log_mac(const uint8_t* mac) {
+    constexpr char digits[] = "0123456789abcdef";
+    for (uint8_t i = 0; i < 6; ++i) {
+        if (i != 0) serial::write(":");
+        serial::write_char(digits[mac[i] >> 4]);
+        serial::write_char(digits[mac[i] & 0x0f]);
+    }
+}
+
+void log_eth_summary(const uint8_t* frame, uint32_t len) {
+    serial::write("virtio-net RX frame len ");
+    serial::write_hex(len);
+    if (len >= ETH_HEADER_SIZE) {
+        const uint16_t ethertype = static_cast<uint16_t>((frame[12] << 8) | frame[13]);
+        serial::write(" dst ");
+        log_mac(frame);
+        serial::write(" src ");
+        log_mac(frame + 6);
+        serial::write(" ethertype ");
+        serial::write_hex(ethertype);
+    }
+    serial::write("\n");
+}
+
+void poll_tx_complete() {
+    VirtQueue& tx = net.tx;
+    while (tx.last_used_idx != tx.used->idx) {
+        const VirtqUsedElem& used = tx.used->ring[tx.last_used_idx % tx.size];
+        serial::write("virtio-net TX complete desc ");
+        serial::write_hex(used.id);
+        serial::write(" len ");
+        serial::write_hex(used.len);
+        serial::write("\n");
+        tx.last_used_idx = static_cast<uint16_t>(tx.last_used_idx + 1);
+    }
+}
+
+void send_dummy_broadcast() {
+    if (net.tx.size < 2) {
+        serial::write("virtio-net TX queue too small\n");
+        return;
+    }
+
+    net.tx_header_phys = mm::alloc_page();
+    mm::zero_page(net.tx_header_phys);
+    net.tx_header = static_cast<VirtioNetHdr*>(mm::phys_to_virt(net.tx_header_phys));
+    net.tx_payload_phys = mm::alloc_page();
+    mm::zero_page(net.tx_payload_phys);
+    net.tx_payload = static_cast<uint8_t*>(mm::phys_to_virt(net.tx_payload_phys));
+
+    uint8_t frame[60]{};
+    for (uint8_t i = 0; i < 6; ++i) frame[i] = 0xff;
+    const uint8_t fallback_src[6] = {0x02, 0x4d, 0x53, 0x00, 0x00, 0x01};
+    memcpy_local(frame + 6, net.has_mac ? net.mac : fallback_src, 6);
+    frame[12] = 0x88;
+    frame[13] = 0xb5;
+    frame[14] = 'M';
+    frame[15] = 'S';
+    memcpy_local(net.tx_payload, frame, sizeof(frame));
+
+    net.tx.desc[TX_HEADER_DESC].addr = net.tx_header_phys;
+    net.tx.desc[TX_HEADER_DESC].len = sizeof(VirtioNetHdr);
+    net.tx.desc[TX_HEADER_DESC].flags = VIRTQ_DESC_F_NEXT;
+    net.tx.desc[TX_HEADER_DESC].next = TX_PAYLOAD_DESC;
+    net.tx.desc[TX_PAYLOAD_DESC].addr = net.tx_payload_phys;
+    net.tx.desc[TX_PAYLOAD_DESC].len = sizeof(frame);
+    net.tx.desc[TX_PAYLOAD_DESC].flags = 0;
+    net.tx.desc[TX_PAYLOAD_DESC].next = 0;
+
+    net.tx.avail->ring[net.tx.avail->idx % net.tx.size] = TX_HEADER_DESC;
+    net.tx.avail->idx = static_cast<uint16_t>(net.tx.avail->idx + 1);
+    io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_TX);
+    serial::write("virtio-net TX submitted broadcast ethertype 0x88b5\n");
+    poll_tx_complete();
+}
+
+} // namespace
+
+namespace virtio_net {
+
+void init() {
+    pci::Device device{};
+    if (!pci::find_virtio_net(&device)) return;
+
+    const uint32_t bar0 = pci::read_config32(device.bus, device.slot, device.function, PCI_BAR0);
+    if ((bar0 & 1u) == 0) {
+        serial::write("virtio-net BAR0 is not an I/O BAR\n");
+        return;
+    }
+    net.io_base = static_cast<uint16_t>(bar0 & ~0x3u);
+
+    const uint16_t command = pci::read_config16(device.bus, device.slot, device.function, PCI_COMMAND);
+    pci::write_config16(
+        device.bus,
+        device.slot,
+        device.function,
+        PCI_COMMAND,
+        static_cast<uint16_t>(command | PCI_COMMAND_IO | PCI_COMMAND_BUS_MASTER)
+    );
+
+    io_write8(VIRTIO_DEVICE_STATUS, 0);
+    io_write8(VIRTIO_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
+    io_write8(VIRTIO_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+
+    const uint32_t device_features = io_read32(VIRTIO_DEVICE_FEATURES);
+    const uint32_t accepted_features = device_features & VIRTIO_NET_F_MAC;
+    io_write32(VIRTIO_GUEST_FEATURES, accepted_features);
+    io_write8(VIRTIO_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
+
+    serial::write("virtio-net features device ");
+    serial::write_hex(device_features);
+    serial::write(" accepted ");
+    serial::write_hex(accepted_features);
+    serial::write(" io ");
+    serial::write_hex(net.io_base);
+    serial::write("\n");
+
+    if ((accepted_features & VIRTIO_NET_F_MAC) != 0) {
+        for (uint8_t i = 0; i < 6; ++i) {
+            net.mac[i] = io_read8(static_cast<uint16_t>(VIRTIO_CONFIG + i));
+        }
+        net.has_mac = true;
+        serial::write("virtio-net MAC ");
+        log_mac(net.mac);
+        serial::write("\n");
+    }
+
+    if (!setup_queue(&net.rx, QUEUE_RX) || !setup_queue(&net.tx, QUEUE_TX) || !setup_rx_buffers()) {
+        io_write8(VIRTIO_DEVICE_STATUS, STATUS_FAILED);
+        return;
+    }
+
+    io_write8(VIRTIO_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
+    net.ready = true;
+    serial::write("virtio-net init complete\n");
+    send_dummy_broadcast();
+}
+
+void poll_rx() {
+    if (!net.ready) return;
+
+    VirtQueue& rx = net.rx;
+    while (rx.last_used_idx != rx.used->idx) {
+        const VirtqUsedElem& used = rx.used->ring[rx.last_used_idx % rx.size];
+        if (used.id < RX_BUFFER_COUNT && used.len >= sizeof(VirtioNetHdr)) {
+            log_eth_summary(net.rx_buffers[used.id].virt + sizeof(VirtioNetHdr), used.len - sizeof(VirtioNetHdr));
+            submit_rx_buffer(static_cast<uint16_t>(used.id));
+            io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_RX);
+        } else {
+            serial::write("virtio-net RX unexpected desc ");
+            serial::write_hex(used.id);
+            serial::write(" len ");
+            serial::write_hex(used.len);
+            serial::write("\n");
+        }
+        rx.last_used_idx = static_cast<uint16_t>(rx.last_used_idx + 1);
+    }
+
+    poll_tx_complete();
+}
+
+} // namespace virtio_net
