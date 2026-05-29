@@ -248,3 +248,18 @@ QEMU_NET_DEVICE ?= virtio-net-pci,netdev=net0,disable-modern=on
 - Do not replace the Makefile/CMake split unless explicitly asked.
 - If a command fails because Limine, QEMU, OVMF, or network access is unavailable, report the environment limitation and include what did run.
 
+## Ownership And Copies
+
+Moonshot prefers loaned and borrowed views over copying.
+
+When data already exists in kernel-owned storage:
+
+- expose immutable views where possible
+- validate bounds explicitly
+- preserve ownership boundaries
+- avoid copies unless ownership transfer or lifetime extension requires them
+
+Copies should be intentional and justified.
+
+Zero-copy is a design goal, not a strict requirement.
+Correctness and ownership invariants take priority.
