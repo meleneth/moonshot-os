@@ -1,5 +1,8 @@
 #include "http.hpp"
 
+#include "http_ingress.hpp"
+#include "http_lifecycle.hpp"
+#include "http_parse.hpp"
 #include "mm/paging.hpp"
 #include "serial.hpp"
 #include "virtio_net.hpp"
@@ -8,20 +11,6 @@
 #include <stdint.h>
 
 namespace {
-
-struct Slice {
-    const char* data;
-    size_t size;
-};
-
-struct Request {
-    Slice method;
-    Slice scheme;
-    Slice host;
-    Slice path;
-    Slice query;
-    bool valid;
-};
 
 struct HttpRequestObject {
     uintptr_t user_mapping_base;
@@ -32,20 +21,13 @@ struct HttpRequestObject {
     bool mapped;
 };
 
-enum class ResponseState {
-    Inactive,
-    HeadersOpen,
-    BodyOpen,
-    Finished,
-};
-
 constexpr uint64_t ERROR = UINT64_MAX;
 
 constexpr char REQUEST_LINE[] = "GET http://domain/page.html?foo=bar;baz=bam";
 constexpr uint64_t USER_HTTP_REQUEST_PAGE = 0x0000000070001000ULL;
 constexpr uint64_t USER_HTTP_REQUEST_PAGE_SIZE = 4096;
 
-Request request{};
+http_parse::ParsedRequest request{};
 HttpRequestObject request_object{
     .user_mapping_base = USER_HTTP_REQUEST_PAGE,
     .physical_page = 0,
@@ -55,80 +37,26 @@ HttpRequestObject request_object{
     .mapped = false,
 };
 bool invocation_accepted = false;
-ResponseState response_state = ResponseState::Inactive;
-bool response_status_set = false;
+http_lifecycle::ResponseLifecycle response_lifecycle{};
 bool line_discarding = false;
 bool saw_carriage_return = false;
 uint32_t last_reported_input_dropped = 0;
 size_t line_size = 0;
-constexpr size_t LINE_BUFFER_SIZE = 512;
-char line_buffer[LINE_BUFFER_SIZE]{};
+char line_buffer[http_ingress::REQUEST_LINE_BUFFER_SIZE]{};
 
-size_t cstr_len(const char* s) {
-    size_t n = 0;
-    while (s[n] != '\0') ++n;
-    return n;
-}
-
-bool slice_eq(Slice slice, const char* text) {
-    const size_t len = cstr_len(text);
-    if (slice.size != len) return false;
-    for (size_t i = 0; i < len; ++i) {
-        if (slice.data[i] != text[i]) return false;
+const char* ingress_source_name(http::HttpIngressSource source) {
+    switch (source) {
+    case http::HttpIngressSource::Serial:
+        return "serial";
+    case http::HttpIngressSource::Network:
+        return "network";
+    case http::HttpIngressSource::Synthetic:
+        return "synthetic";
     }
-    return true;
+    return "unknown";
 }
 
-const char* find_char(const char* begin, const char* end, char needle) {
-    for (const char* p = begin; p < end; ++p) {
-        if (*p == needle) return p;
-    }
-    return end;
-}
-
-bool starts_with(const char* begin, const char* end, const char* prefix) {
-    for (size_t i = 0; prefix[i] != '\0'; ++i) {
-        if (begin + i >= end || begin[i] != prefix[i]) return false;
-    }
-    return true;
-}
-
-bool printable(char c) {
-    return c >= 0x20 && c <= 0x7e;
-}
-
-bool parse_request_line(const char* line) {
-    const char* begin = line;
-    const char* end = line + cstr_len(line);
-    const char* method_end = find_char(begin, end, ' ');
-    if (method_end == end) return false;
-
-    request.method = Slice{begin, static_cast<size_t>(method_end - begin)};
-    if (!slice_eq(request.method, "GET")) return false;
-
-    const char* target = method_end + 1;
-    if (!starts_with(target, end, "http://")) return false;
-
-    request.scheme = Slice{target, 4};
-    const char* host_begin = target + 7;
-    const char* path_begin = find_char(host_begin, end, '/');
-    if (path_begin == end || path_begin == host_begin) return false;
-
-    request.host = Slice{host_begin, static_cast<size_t>(path_begin - host_begin)};
-
-    const char* query_begin = find_char(path_begin, end, '?');
-    if (query_begin == end) {
-        request.path = Slice{path_begin, static_cast<size_t>(end - path_begin)};
-        request.query = Slice{end, 0};
-    } else {
-        request.path = Slice{path_begin, static_cast<size_t>(query_begin - path_begin)};
-        request.query = Slice{query_begin + 1, static_cast<size_t>(end - query_begin - 1)};
-    }
-
-    return request.path.size != 0;
-}
-
-moonshot::HttpRequestView view_from_request(const Request& parsed) {
+moonshot::HttpRequestView view_from_request(const http_parse::ParsedRequest& parsed) {
     return moonshot::HttpRequestView{
         .method = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(parsed.method.data), parsed.method.size),
         .scheme = moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(parsed.scheme.data), parsed.scheme.size),
@@ -162,7 +90,7 @@ bool request_view_inside_storage(moonshot::HttpRequestView view) {
 }
 
 void clear_request_object() {
-    request = Request{};
+    request = http_parse::ParsedRequest{};
     request_object.view = {};
     request_object.active = false;
 }
@@ -189,12 +117,11 @@ bool read_user_bytes(uint64_t ptr, uint64_t size) {
 }
 
 void reset_response_state() {
-    response_state = ResponseState::Inactive;
-    response_status_set = false;
+    response_lifecycle.reset();
 }
 
 bool response_cap_valid() {
-    return response_state == ResponseState::HeadersOpen || response_state == ResponseState::BodyOpen;
+    return response_lifecycle.response_cap_valid();
 }
 
 void log_lifecycle_violation(const char* message) {
@@ -239,7 +166,11 @@ bool enqueue_request_line(const char* line, uint64_t size) {
     user_request_line[size] = '\0';
     mm::mark_readonly(request_object.user_mapping_base, request_object.mapping_size);
 
-    request.valid = parse_request_line(user_request_line);
+    request.valid = http_parse::parse_request_line(
+        user_request_line,
+        static_cast<size_t>(size),
+        &request
+    );
     if (!request.valid) {
         request_object.view = {};
         return false;
@@ -253,6 +184,65 @@ bool enqueue_request_line(const char* line, uint64_t size) {
     }
     request_object.active = true;
     return request.valid;
+}
+
+bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::HttpIngressSource source) {
+    const char* source_name = ingress_source_name(source);
+    const http_ingress::SubmitValidation validation =
+        http_ingress::validate_request_line_submission(bytes, size, invocation_accepted, request.valid);
+
+    if (validation.result == http_ingress::SubmitResult::Empty) {
+        serial::write("HTTP ");
+        serial::write(source_name);
+        serial::write(" ingress rejected empty request line\n");
+        return false;
+    }
+
+    if (validation.result == http_ingress::SubmitResult::Oversized) {
+        serial::write("HTTP ");
+        serial::write(source_name);
+        serial::write(" ingress rejected oversized request line\n");
+        return false;
+    }
+
+    if (validation.result == http_ingress::SubmitResult::NonAscii) {
+        serial::write("HTTP ");
+        serial::write(source_name);
+        serial::write(" ingress rejected non-ASCII request line\n");
+        return false;
+    }
+
+    if (validation.result == http_ingress::SubmitResult::ActiveInvocation) {
+        serial::write("HTTP ");
+        serial::write(source_name);
+        serial::write(" ingress dropped request line; invocation active\n");
+        return false;
+    }
+
+    if (validation.result == http_ingress::SubmitResult::PendingFull) {
+        serial::write("HTTP ");
+        serial::write(source_name);
+        serial::write(" ingress dropped request line; pending slot full\n");
+        return false;
+    }
+
+    serial::write("HTTP ");
+    serial::write(source_name);
+    serial::write(" ingress request line: ");
+    serial::write(reinterpret_cast<const char*>(bytes), static_cast<size_t>(validation.trimmed_size));
+    serial::write("\n");
+
+    if (!enqueue_request_line(reinterpret_cast<const char*>(bytes), validation.trimmed_size)) {
+        serial::write("HTTP ");
+        serial::write(source_name);
+        serial::write(" ingress parse error\n");
+        return false;
+    }
+
+    serial::write("HTTP ");
+    serial::write(source_name);
+    serial::write(" ingress accepted; queued HTTP invocation\n");
+    return true;
 }
 
 void report_serial_overflow_if_needed() {
@@ -278,19 +268,11 @@ void complete_line() {
         return;
     }
 
-    line_buffer[line_size] = '\0';
-    serial::write("received HTTP request line: ");
-    serial::write(line_buffer, line_size);
-    serial::write("\n");
-
-    if (!enqueue_request_line(line_buffer, line_size)) {
-        serial::write("parse failed\n");
-        serial::write("HTTP request parse error\n");
-        line_size = 0;
-        return;
-    }
-
-    serial::write("parse succeeded; queued HTTP invocation\n");
+    submit_complete_request_line(
+        reinterpret_cast<const uint8_t*>(line_buffer),
+        line_size,
+        http::HttpIngressSource::Serial
+    );
     line_size = 0;
 }
 
@@ -315,7 +297,7 @@ void process_serial_byte(char c) {
         return;
     }
 
-    if (!printable(c)) {
+    if (!http_parse::is_printable_ascii(c)) {
         return;
     }
 
@@ -323,7 +305,7 @@ void process_serial_byte(char c) {
         return;
     }
 
-    if (line_size + 1 >= LINE_BUFFER_SIZE) {
+    if (line_size + 1 >= http_ingress::REQUEST_LINE_BUFFER_SIZE) {
         serial::write("request line too long; discarding until newline\n");
         line_discarding = true;
         line_size = 0;
@@ -382,8 +364,7 @@ uint64_t handle_service(uint64_t selector, uint64_t arg0) {
     invocation->response = moonshot::CAP_HTTP_RESPONSE;
 
     invocation_accepted = true;
-    response_state = ResponseState::HeadersOpen;
-    response_status_set = false;
+    response_lifecycle.begin_invocation();
 
     serial::write("HTTP service accepted queued invocation\n");
     return moonshot::OK;
@@ -399,24 +380,15 @@ void write_status(uint64_t status) {
     }
 }
 
-bool checked_span_array_size(uint64_t count, uint64_t* size) {
-    if (count > UINT64_MAX / sizeof(moonshot::ByteSpan)) {
-        return false;
-    }
-    *size = count * sizeof(moonshot::ByteSpan);
-    return true;
-}
-
-void start_response_body_if_needed() {
-    if (response_state == ResponseState::HeadersOpen) {
+void write_header_body_separator_if_needed(http_lifecycle::ResponseState previous_state) {
+    if (previous_state == http_lifecycle::ResponseState::HeadersOpen) {
         serial::write("\n");
-        response_state = ResponseState::BodyOpen;
     }
 }
 
 uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
     if (!response_cap_valid()) {
-        if (response_state == ResponseState::Finished) {
+        if (response_lifecycle.state() == http_lifecycle::ResponseState::Finished) {
             log_lifecycle_violation("response operation after finish");
         } else {
             log_lifecycle_violation("response operation without active invocation");
@@ -426,24 +398,23 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
 
     switch (static_cast<moonshot::HttpResponseOp>(selector)) {
     case moonshot::HttpResponseOp::SetStatus:
-        if (response_state != ResponseState::HeadersOpen) {
-            log_lifecycle_violation("set status after body write");
+        if (!response_lifecycle.set_status()) {
+            if (response_lifecycle.state() != http_lifecycle::ResponseState::HeadersOpen) {
+                log_lifecycle_violation("set status after body write");
+            } else {
+                log_lifecycle_violation("set status more than once");
+            }
             return moonshot::ERR_INVALID;
         }
-        if (response_status_set) {
-            log_lifecycle_violation("set status more than once");
-            return moonshot::ERR_INVALID;
-        }
-        response_status_set = true;
         write_status(arg0);
         return moonshot::OK;
     case moonshot::HttpResponseOp::AddHeader: {
-        if (response_state != ResponseState::HeadersOpen) {
-            log_lifecycle_violation("add header after body write");
-            return moonshot::ERR_INVALID;
-        }
-        if (!response_status_set) {
-            log_lifecycle_violation("add header before status");
+        if (!response_lifecycle.add_header()) {
+            if (response_lifecycle.state() != http_lifecycle::ResponseState::HeadersOpen) {
+                log_lifecycle_violation("add header after body write");
+            } else {
+                log_lifecycle_violation("add header before status");
+            }
             return moonshot::ERR_INVALID;
         }
         if (!read_user_bytes(arg0, sizeof(moonshot::HeaderArgs))) {
@@ -466,7 +437,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         return moonshot::OK;
     }
     case moonshot::HttpResponseOp::Write:
-        if (!response_status_set) {
+        if (!response_lifecycle.status_set()) {
             log_lifecycle_violation("write before status");
             return moonshot::ERR_INVALID;
         }
@@ -474,11 +445,18 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             log_lifecycle_violation("write with unreadable body bytes");
             return moonshot::ERR_INVALID;
         }
-        start_response_body_if_needed();
+        {
+            const auto previous_state = response_lifecycle.state();
+            if (!response_lifecycle.write()) {
+                log_lifecycle_violation("write rejected by response lifecycle");
+                return moonshot::ERR_INVALID;
+            }
+            write_header_body_separator_if_needed(previous_state);
+        }
         serial::write(reinterpret_cast<const char*>(arg0), static_cast<size_t>(arg1));
         return arg1;
     case moonshot::HttpResponseOp::Writev: {
-        if (!response_status_set) {
+        if (!response_lifecycle.status_set()) {
             log_lifecycle_violation("writev before status");
             return moonshot::ERR_INVALID;
         }
@@ -492,7 +470,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         }
 
         uint64_t vector_size = 0;
-        if (!checked_span_array_size(arg1, &vector_size)) {
+        if (!http_lifecycle::checked_span_array_size(arg1, &vector_size)) {
             log_lifecycle_violation("writev span array size overflow");
             return moonshot::ERR_INVALID;
         }
@@ -522,7 +500,14 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             total += span.size;
         }
 
-        start_response_body_if_needed();
+        {
+            const auto previous_state = response_lifecycle.state();
+            if (!response_lifecycle.writev(spans, arg1, &total)) {
+                log_lifecycle_violation("writev rejected by response lifecycle");
+                return moonshot::ERR_INVALID;
+            }
+            write_header_body_separator_if_needed(previous_state);
+        }
         for (uint64_t i = 0; i < arg1; ++i) {
             const moonshot::ByteSpan span = spans[i];
             serial::write(reinterpret_cast<const char*>(span.data), span.size);
@@ -530,14 +515,12 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         return total;
     }
     case moonshot::HttpResponseOp::Finish:
-        if (!response_status_set) {
+        if (!response_lifecycle.finish()) {
             log_lifecycle_violation("finish before status");
             return moonshot::ERR_INVALID;
         }
         clear_request_object();
         invocation_accepted = false;
-        response_state = ResponseState::Finished;
-        response_status_set = false;
         serial::write("HTTP response finished; returning to accept loop\n");
         return moonshot::OK;
     }
@@ -561,7 +544,15 @@ uint64_t handle_request(uint64_t selector) {
 namespace http {
 
 bool prepare_request_line(const char* line, uint64_t size) {
-    return enqueue_request_line(line, size);
+    return submit_request_line(
+        reinterpret_cast<const uint8_t*>(line),
+        size,
+        HttpIngressSource::Synthetic
+    );
+}
+
+bool submit_request_line(const uint8_t* bytes, uint64_t size, HttpIngressSource source) {
+    return submit_complete_request_line(bytes, size, source);
 }
 
 void init_synthetic_request() {

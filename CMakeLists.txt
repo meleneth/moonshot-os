@@ -1,0 +1,34 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(moonshot_host_tests LANGUAGES CXX)
+
+include(CTest)
+include(cmake/GetCPM.cmake)
+
+CPMAddPackage(
+    NAME Catch2
+    VERSION 3.7.1
+    GITHUB_REPOSITORY catchorg/Catch2
+    OPTIONS
+        "CATCH_INSTALL_DOCS OFF"
+        "CATCH_INSTALL_EXTRAS OFF"
+)
+
+add_executable(moonshot_http_pure_tests
+    tests/http_pure_tests.cpp
+    kernel/http_parse.cpp
+    kernel/http_ingress.cpp
+    kernel/http_lifecycle.cpp
+)
+
+target_compile_features(moonshot_http_pure_tests PRIVATE cxx_std_20)
+target_compile_options(moonshot_http_pure_tests PRIVATE -Wall -Wextra)
+target_include_directories(moonshot_http_pure_tests PRIVATE
+    kernel
+    shared
+)
+target_link_libraries(moonshot_http_pure_tests PRIVATE Catch2::Catch2WithMain)
+
+list(APPEND CMAKE_MODULE_PATH "${Catch2_SOURCE_DIR}/extras")
+include(Catch)
+catch_discover_tests(moonshot_http_pure_tests)

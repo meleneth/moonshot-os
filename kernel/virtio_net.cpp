@@ -1,6 +1,7 @@
 #include "virtio_net.hpp"
 
 #include "arch/x86_64.hpp"
+#include "http.hpp"
 #include "mm/physical_allocator.hpp"
 #include "pci.hpp"
 #include "serial.hpp"
@@ -42,6 +43,7 @@ constexpr uint16_t TX_HEADER_DESC = 0;
 constexpr uint16_t TX_PAYLOAD_DESC = 1;
 constexpr uint32_t FRAME_BUFFER_SIZE = 2048;
 constexpr uint16_t ETH_HEADER_SIZE = 14;
+constexpr uint16_t MOONSHOT_HTTP_ETHERTYPE = 0x88b6;
 constexpr uint64_t PAGE_SIZE = 4096;
 
 struct [[gnu::packed]] VirtqDesc {
@@ -252,6 +254,22 @@ void log_eth_summary(const uint8_t* frame, uint32_t len) {
     serial::write("\n");
 }
 
+void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
+    log_eth_summary(frame, len);
+    if (len < ETH_HEADER_SIZE) {
+        return;
+    }
+
+    const uint16_t ethertype = static_cast<uint16_t>((frame[12] << 8) | frame[13]);
+    if (ethertype != MOONSHOT_HTTP_ETHERTYPE) {
+        return;
+    }
+
+    const uint8_t* payload = frame + ETH_HEADER_SIZE;
+    const uint64_t payload_size = len - ETH_HEADER_SIZE;
+    http::submit_request_line(payload, payload_size, http::HttpIngressSource::Network);
+}
+
 void poll_tx_complete() {
     VirtQueue& tx = net.tx;
     while (tx.last_used_idx != tx.used->idx) {
@@ -373,7 +391,7 @@ void poll_rx() {
     while (rx.last_used_idx != rx.used->idx) {
         const VirtqUsedElem& used = rx.used->ring[rx.last_used_idx % rx.size];
         if (used.id < RX_BUFFER_COUNT && used.len >= sizeof(VirtioNetHdr)) {
-            log_eth_summary(net.rx_buffers[used.id].virt + sizeof(VirtioNetHdr), used.len - sizeof(VirtioNetHdr));
+            dispatch_rx_frame(net.rx_buffers[used.id].virt + sizeof(VirtioNetHdr), used.len - sizeof(VirtioNetHdr));
             submit_rx_buffer(static_cast<uint16_t>(used.id));
             io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_RX);
         } else {

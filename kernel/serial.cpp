@@ -1,4 +1,5 @@
 #include "arch/x86_64.hpp"
+#include "ring_buffer.hpp"
 #include "serial.hpp"
 #include <stdint.h>
 
@@ -6,10 +7,8 @@ namespace {
 constexpr uint16_t COM1 = 0x3F8;
 constexpr size_t INPUT_RING_SIZE = 1024;
 
-volatile uint16_t input_head = 0;
-volatile uint16_t input_tail = 0;
 volatile uint32_t input_dropped = 0;
-char input_ring[INPUT_RING_SIZE]{};
+kernel::RingBuffer<char, INPUT_RING_SIZE> input_ring{};
 
 int transmit_empty() {
     return arch::x86_64::inb(COM1 + 5) & 0x20;
@@ -20,15 +19,9 @@ int receive_ready() {
 }
 
 void push_received_char(char c) {
-    const uint16_t head = input_head;
-    const uint16_t next = static_cast<uint16_t>((head + 1) % INPUT_RING_SIZE);
-    if (next == input_tail) {
+    if (!input_ring.push(c)) {
         input_dropped = input_dropped + 1;
-        return;
     }
-
-    input_ring[head] = c;
-    input_head = next;
 }
 }
 
@@ -65,14 +58,7 @@ void handle_receive_interrupt() {
 }
 
 bool read_received_char(char* out) {
-    const uint16_t tail = input_tail;
-    if (tail == input_head) {
-        return false;
-    }
-
-    *out = input_ring[tail];
-    input_tail = static_cast<uint16_t>((tail + 1) % INPUT_RING_SIZE);
-    return true;
+    return input_ring.pop(out);
 }
 
 uint32_t dropped_input_bytes() {

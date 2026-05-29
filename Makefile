@@ -9,6 +9,7 @@ QEMU_NET_DEVICE ?= virtio-net-pci,netdev=net0,disable-modern=on
 CXX := g++
 
 KERNEL_SRCS := $(shell find kernel -name '*.cpp' | sort)
+HOST_TEST_BUILD := $(BUILD)/cpm-host-tests
 
 KERNEL_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
 	-fno-stack-protector -fno-pie -no-pie \
@@ -31,7 +32,7 @@ ifeq ($(MOONSHOT_HTTP_LIFECYCLE_TEST),1)
 USER_CXXFLAGS += -DMOONSHOT_HTTP_LIFECYCLE_TEST
 endif
 
-.PHONY: all iso run run-net-rx run-uefi clean check-limine
+.PHONY: all iso run run-net-rx run-uefi test clean check-limine
 
 all: $(ISO)
 
@@ -55,6 +56,14 @@ $(BUILD)/initial_web_response.elf: user/initial_web_response.cpp user/moonshot_r
 
 $(BUILD)/kernel.elf: $(KERNEL_SRCS) kernel/linker.ld kernel/limine.h shared/moonshot_abi.hpp | $(BUILD)
 	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -Ishared -T kernel/linker.ld -o $@ $(KERNEL_SRCS)
+
+$(HOST_TEST_BUILD)/CMakeCache.txt: CMakeLists.txt cmake/GetCPM.cmake | $(BUILD)
+	cmake -S . -B $(HOST_TEST_BUILD)
+
+test: | $(BUILD)
+	cmake -S . -B $(HOST_TEST_BUILD)
+	cmake --build $(HOST_TEST_BUILD)
+	ctest --test-dir $(HOST_TEST_BUILD) --output-on-failure
 
 $(ISO): check-limine $(BUILD)/kernel.elf $(BUILD)/hello.elf $(BUILD)/initial_web_response.elf limine.conf
 	rm -rf $(ISO_ROOT)

@@ -6,8 +6,15 @@
 
 namespace http {
 
+enum class HttpIngressSource {
+    Serial,
+    Network,
+    Synthetic,
+};
+
 void init_synthetic_request();
 bool prepare_request_line(const char* line, uint64_t size);
+bool submit_request_line(const uint8_t* bytes, uint64_t size, HttpIngressSource source);
 uint64_t cap_invoke(
     moonshot::Capability capability,
     uint64_t selector,

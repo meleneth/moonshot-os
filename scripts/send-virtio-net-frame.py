@@ -2,6 +2,8 @@
 import argparse
 import socket
 
+DEFAULT_HTTP_LINE = "GET http://net/index.html?foo=bar;baz=bam"
+
 
 def parse_mac(text):
     parts = text.split(":")
@@ -22,13 +24,18 @@ def main():
     parser.add_argument("--dst", type=parse_mac, default=parse_mac("ff:ff:ff:ff:ff:ff"))
     parser.add_argument("--src", type=parse_mac, default=parse_mac("02:4d:53:52:58:01"))
     parser.add_argument("--ethertype", type=lambda value: int(value, 0), default=0x88B6)
-    parser.add_argument("--payload", default="moonshot-rx-test")
+    parser.add_argument("--payload", help="ASCII payload bytes to send")
+    parser.add_argument("request_line", nargs="?", help="Moonshot HTTP request line payload")
     args = parser.parse_args()
 
     if not 0 <= args.ethertype <= 0xFFFF:
         raise SystemExit("ethertype must fit in 16 bits")
 
-    payload = args.payload.encode("ascii")
+    payload_text = args.payload if args.payload is not None else args.request_line
+    if payload_text is None:
+        payload_text = DEFAULT_HTTP_LINE
+
+    payload = payload_text.encode("ascii")
     frame = args.dst + args.src + args.ethertype.to_bytes(2, "big") + payload
     if len(frame) < 60:
         frame += bytes(60 - len(frame))
@@ -41,7 +48,7 @@ def main():
     src = ":".join(f"{byte:02x}" for byte in args.src)
     print(
         f"sent {len(frame)} byte Ethernet frame to {args.qemu_host}:{args.qemu_port} "
-        f"dst={dst} src={src} ethertype=0x{args.ethertype:04x}"
+        f"dst={dst} src={src} ethertype=0x{args.ethertype:04x} payload={payload_text!r}"
     )
 
 

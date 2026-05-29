@@ -1,0 +1,178 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "http_ingress.hpp"
+#include "http_lifecycle.hpp"
+#include "http_parse.hpp"
+#include "ring_buffer.hpp"
+
+#include <array>
+#include <cstdint>
+
+namespace {
+
+bool slice_matches(http_parse::Slice slice, const char* text) {
+    return http_parse::slice_eq(slice, text);
+}
+
+moonshot::ByteSpan span(const char* text, size_t size) {
+    return moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(text), size);
+}
+
+} // namespace
+
+TEST_CASE("HTTP request-line parser accepts absolute GET URLs") {
+    constexpr char line[] = "GET http://one/index.html";
+    http_parse::ParsedRequest request{};
+
+    REQUIRE(http_parse::parse_request_line(line, sizeof(line) - 1, &request));
+    REQUIRE(request.valid);
+    CHECK(slice_matches(request.method, "GET"));
+    CHECK(slice_matches(request.scheme, "http"));
+    CHECK(slice_matches(request.host, "one"));
+    CHECK(slice_matches(request.path, "/index.html"));
+    CHECK(request.query.size == 0);
+}
+
+TEST_CASE("HTTP request-line parser preserves query strings") {
+    constexpr char line[] = "GET http://one/index.html?foo=bar;baz=bam";
+    http_parse::ParsedRequest request{};
+
+    REQUIRE(http_parse::parse_request_line(line, sizeof(line) - 1, &request));
+    CHECK(slice_matches(request.host, "one"));
+    CHECK(slice_matches(request.path, "/index.html"));
+    CHECK(slice_matches(request.query, "foo=bar;baz=bam"));
+}
+
+TEST_CASE("HTTP request-line parser rejects malformed method or URL") {
+    http_parse::ParsedRequest request{};
+
+    CHECK_FALSE(http_parse::parse_request_line("POST http://one/index.html", 26, &request));
+    CHECK_FALSE(http_parse::parse_request_line("GET /index.html", 15, &request));
+    CHECK_FALSE(http_parse::parse_request_line("GET http:///index.html", 21, &request));
+    CHECK_FALSE(http_parse::parse_request_line("GET http://one", 14, &request));
+}
+
+TEST_CASE("HTTP query lookup supports ampersand and semicolon separators") {
+    constexpr char line[] = "GET http://one/index.html?foo=bar&qux=zap;baz=bam";
+    http_parse::ParsedRequest request{};
+
+    REQUIRE(http_parse::parse_request_line(line, sizeof(line) - 1, &request));
+
+    const http_parse::QueryParam foo = http_parse::find_query_param(request.query, "foo");
+    const http_parse::QueryParam qux = http_parse::find_query_param(request.query, "qux");
+    const http_parse::QueryParam baz = http_parse::find_query_param(request.query, "baz");
+
+    REQUIRE(foo.found);
+    REQUIRE(qux.found);
+    REQUIRE(baz.found);
+    CHECK(slice_matches(foo.value, "bar"));
+    CHECK(slice_matches(qux.value, "zap"));
+    CHECK(slice_matches(baz.value, "bam"));
+}
+
+TEST_CASE("HTTP ingress submit queues valid lines and rejects invalid input") {
+    http_ingress::IngressQueue queue;
+    constexpr char valid[] = "GET http://one/index.html";
+
+    CHECK(queue.submit(reinterpret_cast<const uint8_t*>(valid), sizeof(valid) - 1) == http_ingress::SubmitResult::Accepted);
+    REQUIRE(queue.has_pending());
+    CHECK(slice_matches(queue.pending().host, "one"));
+
+    CHECK(queue.submit(reinterpret_cast<const uint8_t*>(valid), sizeof(valid) - 1) == http_ingress::SubmitResult::PendingFull);
+
+    queue.clear();
+    CHECK(queue.submit(reinterpret_cast<const uint8_t*>(""), 0) == http_ingress::SubmitResult::Empty);
+
+    std::array<uint8_t, http_ingress::REQUEST_LINE_BUFFER_SIZE> oversized{};
+    oversized.fill('x');
+    CHECK(queue.submit(oversized.data(), oversized.size()) == http_ingress::SubmitResult::Oversized);
+}
+
+TEST_CASE("HTTP ingress submit rejects while invocation is active") {
+    http_ingress::IngressQueue queue;
+    constexpr char valid[] = "GET http://one/index.html";
+
+    REQUIRE(queue.submit(reinterpret_cast<const uint8_t*>(valid), sizeof(valid) - 1) == http_ingress::SubmitResult::Accepted);
+    queue.mark_invocation_active();
+    CHECK(queue.submit(reinterpret_cast<const uint8_t*>(valid), sizeof(valid) - 1) == http_ingress::SubmitResult::ActiveInvocation);
+}
+
+TEST_CASE("HTTP response lifecycle moves from headers to body on writes") {
+    http_lifecycle::ResponseLifecycle lifecycle;
+    lifecycle.begin_invocation();
+    REQUIRE(lifecycle.set_status());
+
+    CHECK(lifecycle.state() == http_lifecycle::ResponseState::HeadersOpen);
+    REQUIRE(lifecycle.write());
+    CHECK(lifecycle.state() == http_lifecycle::ResponseState::BodyOpen);
+
+    http_lifecycle::ResponseLifecycle writev_lifecycle;
+    writev_lifecycle.begin_invocation();
+    REQUIRE(writev_lifecycle.set_status());
+    const moonshot::ByteSpan spans[] = {span("ok", 2)};
+    uint64_t total = 0;
+    REQUIRE(writev_lifecycle.writev(spans, 1, &total));
+    CHECK(total == 2);
+    CHECK(writev_lifecycle.state() == http_lifecycle::ResponseState::BodyOpen);
+}
+
+TEST_CASE("HTTP response lifecycle rejects header mutations after body opens") {
+    http_lifecycle::ResponseLifecycle lifecycle;
+    lifecycle.begin_invocation();
+    REQUIRE(lifecycle.set_status());
+    REQUIRE(lifecycle.write());
+
+    CHECK_FALSE(lifecycle.add_header());
+    CHECK_FALSE(lifecycle.set_status());
+}
+
+TEST_CASE("HTTP response lifecycle invalidates finished responses") {
+    http_lifecycle::ResponseLifecycle lifecycle;
+    lifecycle.begin_invocation();
+    REQUIRE(lifecycle.set_status());
+    REQUIRE(lifecycle.finish());
+
+    CHECK(lifecycle.state() == http_lifecycle::ResponseState::Finished);
+    CHECK_FALSE(lifecycle.response_cap_valid());
+    CHECK_FALSE(lifecycle.write());
+
+    const moonshot::ByteSpan spans[] = {span("late", 4)};
+    uint64_t total = 0;
+    CHECK_FALSE(lifecycle.writev(spans, 1, &total));
+    CHECK_FALSE(lifecycle.finish());
+}
+
+TEST_CASE("HTTP writev validation accepts and rejects counts and vectors") {
+    const moonshot::ByteSpan valid[] = {span("a", 1), span("bc", 2)};
+
+    CHECK(http_lifecycle::validate_writev_shape(nullptr, 0).ok);
+    CHECK_FALSE(http_lifecycle::validate_writev_shape(valid, moonshot::HTTP_RESPONSE_MAX_WRITEV + 1).ok);
+
+    const http_lifecycle::WritevValidation accepted = http_lifecycle::validate_writev_shape(valid, 2);
+    REQUIRE(accepted.ok);
+    CHECK(accepted.total == 3);
+
+    CHECK_FALSE(http_lifecycle::validate_writev_shape(nullptr, 1).ok);
+
+    const moonshot::ByteSpan invalid[] = {moonshot::ByteSpan::from(static_cast<const uint8_t*>(nullptr), 1)};
+    CHECK_FALSE(http_lifecycle::validate_writev_shape(invalid, 1).ok);
+}
+
+TEST_CASE("RingBuffer pushes, pops, and reports overflow") {
+    kernel::RingBuffer<char, 4> ring;
+    CHECK(ring.capacity() == 3);
+    CHECK(ring.push('a'));
+    CHECK(ring.push('b'));
+    CHECK(ring.push('c'));
+    CHECK(ring.full());
+    CHECK_FALSE(ring.push('d'));
+
+    char out = 0;
+    REQUIRE(ring.pop(&out));
+    CHECK(out == 'a');
+    REQUIRE(ring.pop(&out));
+    CHECK(out == 'b');
+    REQUIRE(ring.pop(&out));
+    CHECK(out == 'c');
+    CHECK_FALSE(ring.pop(&out));
+}
