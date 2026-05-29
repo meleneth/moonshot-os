@@ -348,7 +348,7 @@ void wait_for_queued_request() {
         virtio_net::poll_rx();
         pump_serial_ingress();
         if (!request.valid) {
-            asm volatile("sti; hlt" ::: "memory");
+            asm volatile("sti; pause" ::: "memory");
         }
     }
 }

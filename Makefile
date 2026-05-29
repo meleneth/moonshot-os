@@ -3,6 +3,8 @@ LIMINE := third_party/limine
 BUILD := build
 ISO_ROOT := $(BUILD)/iso_root
 ISO := $(BUILD)/moonshot.iso
+QEMU_NETDEV ?= user,id=net0
+QEMU_NET_DEVICE ?= virtio-net-pci,netdev=net0,disable-modern=on
 
 CXX := g++
 
@@ -29,7 +31,7 @@ ifeq ($(MOONSHOT_HTTP_LIFECYCLE_TEST),1)
 USER_CXXFLAGS += -DMOONSHOT_HTTP_LIFECYCLE_TEST
 endif
 
-.PHONY: all iso run run-uefi clean check-limine
+.PHONY: all iso run run-net-rx run-uefi clean check-limine
 
 all: $(ISO)
 
@@ -88,8 +90,8 @@ run: $(ISO)
 	qemu-system-x86_64 \
 		-M q35 \
 		-cdrom $(ISO) \
-		-netdev user,id=net0 \
-		-device virtio-net-pci,netdev=net0,disable-modern=on \
+		-netdev $(QEMU_NETDEV) \
+		-device $(QEMU_NET_DEVICE) \
 		-display none \
 		-serial stdio \
 		-no-reboot \
@@ -100,13 +102,16 @@ run: $(ISO)
 		-D qemu.log \
 		-m 512M
 
+run-net-rx:
+	$(MAKE) run QEMU_NETDEV=socket,id=net0,udp=127.0.0.1:5556,localaddr=127.0.0.1:5555
+
 run-uefi: $(ISO)
 	qemu-system-x86_64 \
 		-M q35 \
 		-bios /usr/share/OVMF/OVMF_CODE.fd \
 		-cdrom $(ISO) \
-		-netdev user,id=net0 \
-		-device virtio-net-pci,netdev=net0,disable-modern=on \
+		-netdev $(QEMU_NETDEV) \
+		-device $(QEMU_NET_DEVICE) \
 		-display none \
 		-serial stdio \
 		-no-reboot \
