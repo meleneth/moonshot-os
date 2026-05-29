@@ -39,6 +39,10 @@ HttpRequestObject request_object{
     .mapped = false,
 };
 bool invocation_accepted = false;
+uint64_t next_event_id = 1;
+uint64_t active_event_id = 0;
+uint64_t completed_event_id = 0;
+bool event_finish_pending = false;
 http_lifecycle::ResponseLifecycle response_lifecycle{};
 bool line_discarding = false;
 bool saw_carriage_return = false;
@@ -97,6 +101,14 @@ void clear_request_object() {
     request_object.active = false;
 }
 
+uint64_t allocate_event_id() {
+    const uint64_t id = next_event_id++;
+    if (next_event_id == 0) {
+        next_event_id = 1;
+    }
+    return id;
+}
+
 bool ensure_request_mapping() {
     if (request_object.mapped) {
         return true;
@@ -133,6 +145,11 @@ void log_lifecycle_violation(const char* message) {
     serial::write("\n");
 }
 
+void log_event_lifecycle_violation(const char* message) {
+    metrics::increment(metrics::Counter::EventLifecycleRejectsTotal);
+    log_lifecycle_violation(message);
+}
+
 void log_selector_violation(const char* capability, uint64_t selector) {
     metrics::increment(metrics::Counter::LifecycleRejectsTotal);
     serial::write("HTTP lifecycle violation: invalid ");
@@ -151,6 +168,9 @@ bool enqueue_request_line(const char* line, uint64_t size) {
 
     clear_request_object();
     invocation_accepted = false;
+    active_event_id = 0;
+    completed_event_id = 0;
+    event_finish_pending = false;
     reset_response_state();
 
     if (size + 1 > request_object.mapping_size) {
@@ -253,7 +273,7 @@ bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::Htt
 
     serial::write("HTTP ");
     serial::write(source_name);
-    serial::write(" ingress accepted; queued HTTP invocation\n");
+    serial::write(" ingress accepted; queued HTTP request event\n");
     metrics::increment(metrics::Counter::HttpIngressAcceptedTotal);
     return true;
 }
@@ -338,7 +358,7 @@ void pump_serial_ingress() {
 }
 
 void wait_for_queued_request() {
-    serial::write("waiting for HTTP invocation\n");
+    serial::write("waiting for HTTP request event\n");
     while (!request.valid) {
         virtio_net::poll_rx();
         pump_serial_ingress();
@@ -348,39 +368,96 @@ void wait_for_queued_request() {
     }
 }
 
-uint64_t handle_service(uint64_t selector, uint64_t arg0) {
-    if (static_cast<moonshot::HttpServiceOp>(selector) != moonshot::HttpServiceOp::Accept) {
-        log_selector_violation("service", selector);
-        return moonshot::ERR_INVALID;
+uint64_t handle_event_wait(uint64_t arg0) {
+    if (invocation_accepted) {
+        log_event_lifecycle_violation("event wait while previous event is active");
+        return moonshot::ERR_NO_MORE;
     }
 
-    if (invocation_accepted) {
-        log_lifecycle_violation("accept while previous invocation is active");
+    if (event_finish_pending) {
+        log_event_lifecycle_violation("event wait before previous event finish");
         return moonshot::ERR_NO_MORE;
     }
 
     wait_for_queued_request();
 
-    if (!mm::user_range_writable(arg0, sizeof(moonshot::HttpInvocation))) {
-        log_lifecycle_violation("accept with unwritable invocation pointer");
+    if (!mm::user_range_writable(arg0, sizeof(moonshot::EventInvocation))) {
+        log_event_lifecycle_violation("event wait with unwritable invocation pointer");
         return moonshot::ERR_INVALID;
     }
 
-    auto* invocation = reinterpret_cast<moonshot::HttpInvocation*>(arg0);
+    auto* invocation = reinterpret_cast<moonshot::EventInvocation*>(arg0);
     invocation->abi_version = moonshot::ABI_VERSION;
     if (!request_object.active) {
-        log_lifecycle_violation("request object missing or inactive at accept");
+        log_event_lifecycle_violation("request object missing or inactive at event wait");
         return moonshot::ERR_INVALID;
     }
-    invocation->request = moonshot::CAP_HTTP_REQUEST;
-    invocation->request_view = request_object.view;
-    invocation->response = moonshot::CAP_HTTP_RESPONSE;
+    active_event_id = allocate_event_id();
+    invocation->event_id = active_event_id;
+    invocation->kind = moonshot::EventKind::HttpRequest;
+    invocation->event = moonshot::CAP_HTTP_EVENT;
 
     invocation_accepted = true;
     response_lifecycle.begin_invocation();
     metrics::increment(metrics::Counter::InvocationsAcceptedTotal);
+    metrics::increment(metrics::Counter::EventWaitTotal);
+    metrics::increment(metrics::Counter::EventsDeliveredTotal);
 
-    serial::write("HTTP service accepted queued invocation\n");
+    serial::write("EventPort delivered HTTP request event\n");
+    return moonshot::OK;
+}
+
+uint64_t handle_event_finish(uint64_t event_id) {
+    if (invocation_accepted) {
+        log_event_lifecycle_violation("event finish before response finish");
+        return moonshot::ERR_INVALID;
+    }
+
+    if (!event_finish_pending || event_id != completed_event_id) {
+        log_event_lifecycle_violation("event finish for stale or unknown event");
+        return moonshot::ERR_INVALID;
+    }
+
+    event_finish_pending = false;
+    completed_event_id = 0;
+    serial::write("EventPort finished HTTP request event\n");
+    return moonshot::OK;
+}
+
+uint64_t handle_event_port(uint64_t selector, uint64_t arg0) {
+    switch (static_cast<moonshot::EventPortOp>(selector)) {
+    case moonshot::EventPortOp::Wait:
+        return handle_event_wait(arg0);
+    case moonshot::EventPortOp::Finish:
+        return handle_event_finish(arg0);
+    }
+
+    log_selector_violation("event port", selector);
+    return moonshot::ERR_INVALID;
+}
+
+uint64_t handle_http_event(uint64_t selector, uint64_t arg0) {
+    if (static_cast<moonshot::HttpEventOp>(selector) != moonshot::HttpEventOp::Read) {
+        log_selector_violation("HTTP event", selector);
+        return moonshot::ERR_INVALID;
+    }
+
+    if (!request_object.active || !invocation_accepted || active_event_id == 0) {
+        log_event_lifecycle_violation("stale or inactive HTTP event capability used");
+        return moonshot::ERR_INVALID;
+    }
+
+    if (!mm::user_range_writable(arg0, sizeof(moonshot::HttpRequestEvent))) {
+        log_event_lifecycle_violation("HTTP event read with unwritable event pointer");
+        return moonshot::ERR_INVALID;
+    }
+
+    auto* event = reinterpret_cast<moonshot::HttpRequestEvent*>(arg0);
+    event->abi_version = moonshot::ABI_VERSION;
+    event->request = moonshot::CAP_HTTP_REQUEST;
+    event->request_view = request_object.view;
+    event->response = moonshot::CAP_HTTP_RESPONSE;
+    metrics::increment(metrics::Counter::HttpEventsDeliveredTotal);
     return moonshot::OK;
 }
 
@@ -536,8 +613,11 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         }
         clear_request_object();
         invocation_accepted = false;
+        event_finish_pending = true;
+        completed_event_id = active_event_id;
+        active_event_id = 0;
         metrics::increment(metrics::Counter::ResponsesFinishedTotal);
-        serial::write("HTTP response finished; returning to accept loop\n");
+        serial::write("HTTP response finished; event awaiting finish\n");
         return moonshot::OK;
     }
 
@@ -589,8 +669,11 @@ uint64_t cap_invoke(
     uint64_t arg1,
     uint64_t
 ) {
-    if (capability == moonshot::CAP_HTTP_SERVICE) {
-        return handle_service(selector, arg0);
+    if (capability == moonshot::CAP_EVENT_PORT) {
+        return handle_event_port(selector, arg0);
+    }
+    if (capability == moonshot::CAP_HTTP_EVENT) {
+        return handle_http_event(selector, arg0);
     }
     if (capability == moonshot::CAP_HTTP_RESPONSE) {
         return handle_response(selector, arg0, arg1);
@@ -603,7 +686,7 @@ uint64_t cap_invoke(
         serial::write(reinterpret_cast<const char*>(arg0), static_cast<size_t>(arg1));
         return arg1;
     }
-    if (capability == moonshot::CAP_DELAY_SERVICE || capability == moonshot::CAP_EVENT_PORT) {
+    if (capability == moonshot::CAP_DELAY_SERVICE) {
         return delay_service::cap_invoke(capability, selector, arg0);
     }
 

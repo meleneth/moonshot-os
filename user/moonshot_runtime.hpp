@@ -67,16 +67,36 @@ inline void serial_write(const char* s) {
     serial_write(span(s));
 }
 
-inline uint64_t http_accept(Capability service, HttpInvocation* invocation) {
+inline uint64_t event_wait(Capability event_port, EventInvocation* invocation) {
     return cap_invoke(
-        service,
-        static_cast<uint64_t>(HttpServiceOp::Accept),
+        event_port,
+        static_cast<uint64_t>(EventPortOp::Wait),
         reinterpret_cast<uint64_t>(invocation)
     );
 }
 
-inline uint64_t http_accept(Capability service, HttpInvocation& invocation) {
-    return http_accept(service, &invocation);
+inline uint64_t event_wait(Capability event_port, EventInvocation& invocation) {
+    return event_wait(event_port, &invocation);
+}
+
+inline uint64_t event_finish(Capability event_port, EventId event_id) {
+    return cap_invoke(
+        event_port,
+        static_cast<uint64_t>(EventPortOp::Finish),
+        event_id
+    );
+}
+
+inline uint64_t http_event_read(Capability event, HttpRequestEvent* request_event) {
+    return cap_invoke(
+        event,
+        static_cast<uint64_t>(HttpEventOp::Read),
+        reinterpret_cast<uint64_t>(request_event)
+    );
+}
+
+inline uint64_t http_event_read(Capability event, HttpRequestEvent& request_event) {
+    return http_event_read(event, &request_event);
 }
 
 inline uint64_t http_response_set_status(Capability response, uint64_t status) {
@@ -131,18 +151,6 @@ inline uint64_t delay_after(Capability delay_service, uint64_t milliseconds) {
         static_cast<uint64_t>(DelayServiceOp::After),
         milliseconds
     );
-}
-
-inline uint64_t wait_event(Capability event_port, Event* event) {
-    return cap_invoke(
-        event_port,
-        static_cast<uint64_t>(EventPortOp::Wait),
-        reinterpret_cast<uint64_t>(event)
-    );
-}
-
-inline uint64_t wait_event(Capability event_port, Event& event) {
-    return wait_event(event_port, &event);
 }
 
 } // namespace moonshot

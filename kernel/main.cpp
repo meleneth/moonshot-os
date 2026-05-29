@@ -115,11 +115,9 @@ moonshot::ServiceStart* map_service_start_frame() {
 
     auto* start = reinterpret_cast<moonshot::ServiceStart*>(USER_HTTP_START_FRAME);
     start->abi_version = moonshot::ABI_VERSION;
-    start->http_service = moonshot::CAP_HTTP_SERVICE;
-    start->log = moonshot::CAP_LOG;
-    start->delay_service = moonshot::CAP_DELAY_SERVICE;
     start->event_port = moonshot::CAP_EVENT_PORT;
-    serial::write("mapped ServiceStart with HTTP and delay capabilities\n");
+    start->log = moonshot::CAP_LOG;
+    serial::write("mapped ServiceStart with event port and log capabilities\n");
     return start;
 }
 

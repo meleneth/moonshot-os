@@ -46,40 +46,11 @@ moonshot::ByteSpan query_param(moonshot::ByteSpan query, const char* name) {
     return moonshot::ByteSpan{.data = query.data + query.size, .size = 0};
 }
 
-void respond_text(moonshot::Capability response, const char* body) {
-    moonshot::http_response_set_status(response, 200);
-    moonshot::http_response_add_header(response, "content-type", "text/plain");
-    moonshot::http_response_write(response, body);
-    moonshot::http_response_finish(response);
-}
-
 void handle_request(
-    const moonshot::HttpInvocation& invocation,
-    moonshot::Capability delay_service,
-    moonshot::Capability event_port
+    const moonshot::HttpRequestEvent& http_event
 ) {
-    const moonshot::Capability response = invocation.response;
-    const auto& request = invocation.request_view;
-
-    if (byte_span_equals(request.path, "/sleep")) {
-        const uint64_t token = moonshot::delay_after(delay_service, 1000);
-        if (token == moonshot::ERR_INVALID || token == moonshot::ERR_NO_MORE) {
-            respond_text(response, "delay error\n");
-            return;
-        }
-
-        moonshot::Event event{};
-        const uint64_t waited = moonshot::wait_event(event_port, event);
-        if (waited != moonshot::OK
-            || event.kind != moonshot::EventKind::DelayComplete
-            || event.token != token) {
-            respond_text(response, "delay completion error\n");
-            return;
-        }
-
-        respond_text(response, "slept\n");
-        return;
-    }
+    const moonshot::Capability response = http_event.response;
+    const auto& request = http_event.request_view;
 
     const moonshot::ByteSpan foo = query_param(request.query, "foo");
     const moonshot::ByteSpan baz = query_param(request.query, "baz");
@@ -111,24 +82,34 @@ void expect_rejected(const char* name, uint64_t result) {
     }
 }
 
-void run_lifecycle_negative_tests(moonshot::Capability service) {
+void run_lifecycle_negative_tests(moonshot::Capability event_port) {
     moonshot::serial_write("HTTP lifecycle negative tests begin\n");
 
-    moonshot::HttpInvocation invocation{};
-    const uint64_t accepted = moonshot::http_accept(service, invocation);
-    if (accepted != moonshot::OK || invocation.abi_version != moonshot::ABI_VERSION) {
-        moonshot::serial_write("HTTP lifecycle negative tests could not accept initial invocation\n");
+    moonshot::EventInvocation event{};
+    const uint64_t waited = moonshot::event_wait(event_port, event);
+    if (waited != moonshot::OK
+        || event.abi_version != moonshot::ABI_VERSION
+        || event.kind != moonshot::EventKind::HttpRequest) {
+        moonshot::serial_write("HTTP lifecycle negative tests could not wait initial event\n");
         moonshot::exit(2);
     }
 
-    moonshot::HttpInvocation second{};
-    expect_rejected("accept twice without finishing", moonshot::http_accept(service, second));
-    expect_rejected("accept using response capability", moonshot::http_accept(invocation.response, second));
+    moonshot::EventInvocation second{};
+    expect_rejected("wait twice without finishing", moonshot::event_wait(event_port, second));
 
-    const moonshot::Capability response = invocation.response;
+    moonshot::HttpRequestEvent http{};
+    const uint64_t read = moonshot::http_event_read(event.event, http);
+    if (read != moonshot::OK || http.abi_version != moonshot::ABI_VERSION) {
+        moonshot::serial_write("HTTP lifecycle negative tests could not read HTTP event\n");
+        moonshot::exit(3);
+    }
+    expect_rejected("wait using response capability", moonshot::event_wait(http.response, second));
+    expect_rejected("event finish before response finish", moonshot::event_finish(event_port, event.event_id));
+
+    const moonshot::Capability response = http.response;
     if (moonshot::http_response_set_status(response, 200) != moonshot::OK) {
         moonshot::serial_write("HTTP lifecycle negative tests could not set status\n");
-        moonshot::exit(3);
+        moonshot::exit(4);
     }
 
     const moonshot::ByteSpan body[] = {
@@ -137,7 +118,7 @@ void run_lifecycle_negative_tests(moonshot::Capability service) {
     };
     if (moonshot::http_response_writev(response, body, sizeof(body) / sizeof(body[0])) != 5) {
         moonshot::serial_write("HTTP lifecycle negative tests could not writev body\n");
-        moonshot::exit(4);
+        moonshot::exit(5);
     }
 
     expect_rejected("add header after writev", moonshot::http_response_add_header(response, "x-test", "late"));
@@ -148,13 +129,19 @@ void run_lifecycle_negative_tests(moonshot::Capability service) {
 
     if (moonshot::http_response_finish(response) != moonshot::OK) {
         moonshot::serial_write("HTTP lifecycle negative tests could not finish response\n");
-        moonshot::exit(5);
+        moonshot::exit(6);
+    }
+
+    if (moonshot::event_finish(event_port, event.event_id) != moonshot::OK) {
+        moonshot::serial_write("HTTP lifecycle negative tests could not finish event\n");
+        moonshot::exit(7);
     }
 
     expect_rejected("write after finish", moonshot::http_response_write(response, "late\n"));
     expect_rejected("writev after finish", moonshot::http_response_writev(response, body, sizeof(body) / sizeof(body[0])));
     expect_rejected("double finish", moonshot::http_response_finish(response));
-    expect_rejected("request cap after finish", moonshot::cap_invoke(invocation.request, 0));
+    expect_rejected("double event finish", moonshot::event_finish(event_port, event.event_id));
+    expect_rejected("request cap after finish", moonshot::cap_invoke(http.request, 0));
 
     moonshot::serial_write("HTTP lifecycle negative tests done\n");
     moonshot::exit(0);
@@ -169,16 +156,24 @@ extern "C" void _start(moonshot::ServiceStart* start) {
     }
 
 #ifdef MOONSHOT_HTTP_LIFECYCLE_TEST
-    run_lifecycle_negative_tests(start->http_service);
+    run_lifecycle_negative_tests(start->event_port);
 #endif
 
     for (;;) {
-        moonshot::HttpInvocation invocation{};
-        const uint64_t accepted = moonshot::http_accept(start->http_service, invocation);
-        if (accepted != moonshot::OK || invocation.abi_version != moonshot::ABI_VERSION) {
+        moonshot::EventInvocation event{};
+        const uint64_t waited = moonshot::event_wait(start->event_port, event);
+        if (waited != moonshot::OK || event.abi_version != moonshot::ABI_VERSION) {
             continue;
         }
 
-        handle_request(invocation, start->delay_service, start->event_port);
+        if (event.kind == moonshot::EventKind::HttpRequest) {
+            moonshot::HttpRequestEvent http{};
+            const uint64_t read = moonshot::http_event_read(event.event, http);
+            if (read == moonshot::OK && http.abi_version == moonshot::ABI_VERSION) {
+                handle_request(http);
+            }
+        }
+
+        moonshot::event_finish(start->event_port, event.event_id);
     }
 }
