@@ -7,8 +7,11 @@ QEMU_NETDEV ?= user,id=net0
 QEMU_NET_DEVICE ?= virtio-net-pci,netdev=net0,disable-modern=on
 
 CXX := g++
+NM := nm
 
-KERNEL_SRCS := $(shell find kernel -name '*.cpp' | sort)
+KERNEL_BASE_SRCS := $(filter-out kernel/sml_smoke.cpp,$(shell find kernel -name '*.cpp' | sort))
+KERNEL_SRCS := $(KERNEL_BASE_SRCS)
+KERNEL_EXTRA_DEPS :=
 HOST_TEST_BUILD := $(BUILD)/cpm-host-tests
 
 KERNEL_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
@@ -30,6 +33,12 @@ endif
 
 ifeq ($(MOONSHOT_HTTP_LIFECYCLE_TEST),1)
 USER_CXXFLAGS += -DMOONSHOT_HTTP_LIFECYCLE_TEST
+endif
+
+ifeq ($(MOONSHOT_SML_TEST),1)
+KERNEL_SRCS += kernel/sml_smoke.cpp
+KERNEL_CXXFLAGS += -DMOONSHOT_SML_TEST -Ithird_party/sml/include
+KERNEL_EXTRA_DEPS += third_party/sml/include/boost/sml.hpp
 endif
 
 .PHONY: all iso run run-net-rx run-metrics run-uefi test clean check-limine
@@ -54,8 +63,12 @@ $(BUILD)/hello.elf: user/hello.cpp user/moonshot_runtime.hpp user/user_linker.ld
 $(BUILD)/initial_web_response.elf: user/initial_web_response.cpp user/moonshot_runtime.hpp user/user_linker.ld shared/moonshot_abi.hpp | $(BUILD)
 	$(CXX) $(USER_CXXFLAGS) -Ishared -T user/user_linker.ld -o $@ user/initial_web_response.cpp
 
-$(BUILD)/kernel.elf: $(KERNEL_SRCS) kernel/linker.ld kernel/limine.h shared/moonshot_abi.hpp | $(BUILD)
+$(BUILD)/kernel.elf: $(KERNEL_SRCS) $(KERNEL_EXTRA_DEPS) kernel/linker.ld kernel/limine.h shared/moonshot_abi.hpp | $(BUILD)
 	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -Ishared -T kernel/linker.ld -o $@ $(KERNEL_SRCS)
+	@if $(NM) -C -u $@ | grep -E '(^|[[:space:]])(malloc|free|operator new|operator delete|__cxa_throw|__cxa_allocate_exception|__gxx_personality_v0|typeinfo|vtable|__cxa_pure_virtual)($|[[:space:]])'; then \
+		echo "kernel link requires forbidden runtime support"; \
+		exit 1; \
+	fi
 
 $(HOST_TEST_BUILD)/CMakeCache.txt: CMakeLists.txt cmake/GetCPM.cmake | $(BUILD)
 	cmake -S . -B $(HOST_TEST_BUILD)

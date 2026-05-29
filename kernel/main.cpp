@@ -19,6 +19,10 @@
 extern "C" char __kernel_start[];
 extern "C" char __kernel_end[];
 
+#ifdef MOONSHOT_SML_TEST
+extern "C" void moonshot_sml_smoke_test();
+#endif
+
 namespace {
 
 __attribute__((used, section(".limine_requests_start")))
@@ -124,6 +128,9 @@ moonshot::ServiceStart* map_service_start_frame() {
 extern "C" void kmain() {
     serial::init();
     serial::write("moonshot kernel alive\n");
+#ifdef MOONSHOT_SML_TEST
+    moonshot_sml_smoke_test();
+#endif
 
     if (!LIMINE_BASE_REVISION_SUPPORTED(base_revision)) {
         panic("Limine base revision unsupported");
