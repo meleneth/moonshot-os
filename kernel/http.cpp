@@ -401,6 +401,14 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             return moonshot::ERR_INVALID;
         }
 
+        if (arg1 == 0) {
+            return moonshot::OK;
+        }
+        if (arg1 > moonshot::HTTP_RESPONSE_MAX_WRITEV) {
+            log_lifecycle_violation("writev span count too large");
+            return moonshot::ERR_INVALID;
+        }
+
         uint64_t vector_size = 0;
         if (!checked_span_array_size(arg1, &vector_size)) {
             log_lifecycle_violation("writev span array size overflow");
@@ -411,7 +419,12 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             return moonshot::ERR_INVALID;
         }
 
-        auto* spans = reinterpret_cast<const moonshot::ByteSpan*>(arg0);
+        auto* user_spans = reinterpret_cast<const moonshot::ByteSpan*>(arg0);
+        moonshot::ByteSpan spans[moonshot::HTTP_RESPONSE_MAX_WRITEV]{};
+        for (uint64_t i = 0; i < arg1; ++i) {
+            spans[i] = user_spans[i];
+        }
+
         uint64_t total = 0;
         for (uint64_t i = 0; i < arg1; ++i) {
             const moonshot::ByteSpan span = spans[i];

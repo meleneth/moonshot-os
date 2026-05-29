@@ -20,6 +20,8 @@ constexpr Capability CAP_HTTP_SERVICE = 1;
 constexpr Capability CAP_HTTP_RESPONSE = 2;
 constexpr Capability CAP_LOG = 3;
 
+constexpr uint64_t HTTP_RESPONSE_MAX_WRITEV = 64;
+
 enum class HttpServiceOp : uint64_t {
     Accept = 1,
 };
@@ -85,6 +87,7 @@ struct HeaderArgs {
 // AddHeader uses rdx=pointer to HeaderArgs.
 // Write uses rdx=bytes, rcx=byte count.
 // Writev uses rdx=pointer to ByteSpan array, rcx=span count.
+// Writev accepts at most HTTP_RESPONSE_MAX_WRITEV spans.
 // Finish takes no extra arguments.
 
 } // namespace moonshot

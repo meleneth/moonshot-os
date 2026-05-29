@@ -100,15 +100,28 @@ void run_lifecycle_negative_tests(moonshot::Capability service) {
         moonshot::exit(3);
     }
 
-    moonshot::http_response_write(response, "body\n");
-    expect_rejected("add header after write", moonshot::http_response_add_header(response, "x-test", "late"));
-
-    if (moonshot::http_response_finish(response) != moonshot::OK) {
-        moonshot::serial_write("HTTP lifecycle negative tests could not finish response\n");
+    const moonshot::ByteSpan body[] = {
+        moonshot::span("body"),
+        moonshot::span("\n"),
+    };
+    if (moonshot::http_response_writev(response, body, sizeof(body) / sizeof(body[0])) != 5) {
+        moonshot::serial_write("HTTP lifecycle negative tests could not writev body\n");
         moonshot::exit(4);
     }
 
+    expect_rejected("add header after writev", moonshot::http_response_add_header(response, "x-test", "late"));
+    expect_rejected(
+        "oversized writev count",
+        moonshot::http_response_writev(response, body, moonshot::HTTP_RESPONSE_MAX_WRITEV + 1)
+    );
+
+    if (moonshot::http_response_finish(response) != moonshot::OK) {
+        moonshot::serial_write("HTTP lifecycle negative tests could not finish response\n");
+        moonshot::exit(5);
+    }
+
     expect_rejected("write after finish", moonshot::http_response_write(response, "late\n"));
+    expect_rejected("writev after finish", moonshot::http_response_writev(response, body, sizeof(body) / sizeof(body[0])));
     expect_rejected("double finish", moonshot::http_response_finish(response));
 
     moonshot::serial_write("HTTP lifecycle negative tests done\n");
