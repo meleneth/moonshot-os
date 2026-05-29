@@ -1,34 +1,74 @@
-# Moonshot OS Skeleton
+# Moonshot OS
 
-A deliberately tiny x86_64 freestanding C++ operating system experiment.
+Moonshot is an experimental x86_64 freestanding C++ operating system exploring a capability-oriented, invocation-driven execution model.
 
-Current capabilities:
+Rather than treating processes, threads, sockets, and file descriptors as the primary abstractions, Moonshot is being built around:
 
-* boots with Limine under QEMU
-* prints to serial
-* loads `hello.elf` as a Limine boot module
-* parses enough ELF64 to find `PT_LOAD` segments
-* maps and enters a userspace executable
-
-This is not yet a capability OS. It is the first steel tooth: boot, map, jump.
-
-The long-term direction is a capability-oriented asynchronous operating system with:
-
-* typed kernel interfaces
+* typed capabilities
 * explicit authority transfer
-* async-first execution
-* ownership-aware memory semantics
-* per-core locality
-* modern C++ APIs instead of POSIX-era integer soup
+* event-driven execution
+* invocation-scoped lifetimes
+* suspend/resume semantics
+* loaned memory
+* ownership-aware APIs
+* zero-copy data access where practical
+
+Moonshot is not attempting to be a Unix replacement.
+
+It is an exploration of what a modern asynchronous capability-oriented operating system might look like if designed around web services, observability, and explicit causality from the beginning.
 
 ---
 
-## Expected tools
+# Current Capabilities
+
+Moonshot currently supports:
+
+* booting via Limine under QEMU
+* freestanding x86_64 kernel execution
+* ring-3 userspace ELF modules
+* typed capability invocation ABI
+* immutable request mappings
+* request and response capability lifecycles
+* resident userspace services
+* event-driven invocation delivery
+* invocation suspension and resumption
+* kernel timer events
+* virtio-net ingress and egress
+* custom Ethernet protocol experimentation
+* Prometheus/Grafana metrics export through a host bridge
+* hosted Catch2 coverage for kernel policy logic
+* optional Boost.Ext SML integration under freestanding kernel constraints
+
+The system has already demonstrated:
+
+```text
+network ingress
+→ invocation
+→ capability operation
+→ invocation suspended
+→ completion event
+→ invocation resumed
+→ response
+```
+
+which forms the foundation for future asynchronous services.
+
+---
+
+# Expected Tools
 
 On Debian-ish hosts:
 
 ```bash
-sudo apt install build-essential clang lld xorriso qemu-system-x86 mtools git
+sudo apt install \
+  build-essential \
+  clang \
+  lld \
+  xorriso \
+  qemu-system-x86 \
+  mtools \
+  git \
+  python3
 ```
 
 You also need Limine checked out into `third_party/limine`:
@@ -41,76 +81,86 @@ cp third_party/limine/limine.h kernel/limine.h
 
 ---
 
-## Build and run
+# Build and Run
+
+Build:
 
 ```bash
-make iso
+make
+```
+
+Run:
+
+```bash
 make run
+```
+
+Network ingress test:
+
+```bash
+make run-net-rx
+```
+
+Metrics bridge:
+
+```bash
+make run-metrics
+```
+
+Tests:
+
+```bash
+make test
 ```
 
 Serial output is wired to stdio.
 
 ---
 
-## Repository Shape
+# Repository Shape
 
 ```text
-kernel/       freestanding C++ kernel
-user/         freestanding ELF module packaged into the boot ISO
-build/        build products and ISO staging tree
-third_party/  Limine checkout lives here
+kernel/         freestanding kernel
+user/           freestanding userspace services
+shared/         ABI definitions shared by kernel and userspace
+tests/          Catch2 hosted tests
+scripts/        host-side tooling and metrics bridge
+build/          build products
+third_party/    Limine and external dependencies
 ```
 
 ---
 
-## Big Warning
+# Current Status
 
-The current userspace model is intentionally primitive.
+Moonshot is still an experimental research project.
 
-Right now:
+The architecture is evolving rapidly and no compatibility guarantees are made.
 
-* there is no isolation
-* there is no syscall layer
-* there is no scheduler
-* there is no userspace memory protection
-* there is no process model worth bragging about
-* there is absolutely no security boundary
+Current strengths:
 
-The kernel currently does the minimum necessary to:
+* explicit authority
+* simple execution model
+* strong observability
+* hosted testability
+* small codebase
+* modern C++ implementation
 
-1. boot
-2. establish memory management
-3. map a userspace ELF loaded as a Limine module
-4. transfer execution
+Current limitations:
 
-First boot. Then dignity.
+* no strong isolation boundary
+* no SMP scheduler
+* no persistent storage subsystem
+* no TCP/IP stack
+* no capability persistence
+* no security hardening
+* no production readiness
 
----
-
-# Design Direction
-
-Moonshot is exploring a capability-oriented execution model designed around explicit authority and ownership semantics instead of ambient process privilege.
-
-The current direction intentionally avoids large portions of the traditional POSIX model:
-
-* no ambient authority
-* no untyped file descriptor soup
-* no pointer + length syscall interfaces
-* no assumption that shared mutable state is cheap
-* no assumption that process boundaries are the primary abstraction
-
-Instead, the system is being shaped around:
-
-* typed capabilities
-* capability namespaces
-* explicit authority transfer
-* async-first execution
-* per-core locality
-* message-oriented APIs
-* bounded ownership and lifetime semantics
-* zero-copy borrowed memory where possible
+The focus remains validating execution and ownership models before expanding system surface area.
 
 ---
+
+# Core Concepts
 
 ## Capabilities
 
@@ -121,37 +171,157 @@ Instead, they execute inside a capability namespace containing only the authorit
 Conceptually:
 
 ```cpp
-caps::clock.now();
-caps::log.info("hello");
-caps::storage.put(...);
+caps.log.info("hello");
+caps.clock.now();
+caps.storage.put(...);
 ```
 
-These are not ambient globals in the POSIX sense. They are process-local bindings to capability-backed objects.
+Authority is explicit.
 
-Capabilities may internally resolve to different implementations using variant-based dispatch:
+If a capability is not present, the operation cannot be performed.
+
+Moonshot intentionally avoids ambient authority.
+
+---
+
+## Invocations
+
+Moonshot is invocation-oriented.
+
+Traditional systems typically attach authority to processes.
+
+Moonshot attaches authority to invocations.
+
+An invocation represents a specific causal chain:
+
+```text
+event
+→ invocation
+→ capability operations
+→ completion events
+→ response
+```
+
+Capabilities created during an invocation are associated with that invocation.
+
+The kernel tracks:
+
+* invocation creation
+* suspension
+* resumption
+* completion
+
+This allows causality to become a first-class concept rather than an observability convention.
+
+---
+
+## Event Ports
+
+Services are activated by events.
+
+Conceptually:
+
+```text
+network ingress
+timer completion
+future DNS completion
+future Redis completion
+future database completion
+```
+
+all become events delivered through typed kernel interfaces.
+
+Events create invocations.
+
+Invocations carry authority.
+
+This model avoids traditional blocking execution and encourages explicit asynchronous workflows.
+
+---
+
+## Suspend and Resume
+
+External work is expected to suspend execution rather than block it.
+
+Conceptually:
+
+```text
+request
+→ delay.after(1000)
+→ invocation suspended
+→ timer completion
+→ invocation resumed
+→ response
+```
+
+This mechanism is intended to generalize to:
+
+* databases
+* DNS
+* outbound HTTP
+* storage
+* IPC
+
+without exposing traditional blocking APIs.
+
+---
+
+## Typed Contexts
+
+Moonshot prefers typed context objects over integer handles.
+
+Instead of:
+
+```c
+int fd;
+```
+
+the preferred direction is:
 
 ```cpp
-using StorageCap = std::variant<
-  InMemoryStore,
-  PageStore,
-  RemoteStore
->;
+HttpRequestContext
+InvocationContext
+DelayCompletionContext
 ```
 
-This allows the same program interface to operate against different execution environments without rewriting application code.
+A context combines:
 
-The long-term goal is for application code to depend on semantic capabilities rather than infrastructure details.
+* authority
+* lifecycle state
+* event identity
+* mapped data views
+
+This makes invalid states difficult to express and eliminates many classes of handle confusion.
+
+---
+
+## Loaned Memory
+
+One of the central ideas in Moonshot is loaned memory.
+
+The kernel may map transport or request buffers directly into userspace as immutable borrowed views.
+
+Benefits include:
+
+* reduced copying
+* zero-copy parsing
+* explicit ownership boundaries
+* prevention of accidental mutation
+
+Applications are expected to copy data they wish to retain beyond the lifetime of the loan.
+
+Moonshot already uses immutable request mappings for invocation data.
 
 ---
 
 ## Typed Kernel Interfaces
 
-Kernel APIs are intended to expose typed ownership-aware objects rather than primitive integer handles and pointer/length pairs.
+Moonshot intentionally avoids POSIX-style integer APIs.
 
 Instead of:
 
 ```c
-read(fd, buf, len);
+read(fd, buffer, length);
 ```
 
 the target direction is closer to:
@@ -161,137 +331,122 @@ expected<ReadonlyLoan<RequestBytes>, ReceiveError>
 receive(StreamCapability&);
 ```
 
-Lengths and ownership semantics are carried by the types themselves rather than manually synchronized by callers.
+Ownership, authority, and lifetime semantics are carried by the types themselves.
 
-The ABI direction strongly favors:
+The ABI strongly favors:
 
-* bounded lifetime-tracked objects
-* explicit ownership transfer
 * typed authority
+* explicit ownership
+* bounded lifetimes
 * impossible-to-confuse interfaces
 
 ---
 
-## Loaned Buffers
+## State Machines
 
-One of the central ideas under exploration is loaned memory.
+Moonshot increasingly models lifecycle-oriented behavior as explicit state machines.
 
-The kernel may map request or transport buffers directly into a process as read-only borrowed objects:
+Examples include:
 
-* avoiding unnecessary copies
-* enabling zero-copy parsing
-* enforcing ownership boundaries
-* preventing accidental mutation of kernel-owned memory
+* response lifecycle
+* invocation lifecycle
+* event delivery lifecycle
+* future TCP connection lifecycle
 
-Applications are expected to explicitly copy data they intend to retain beyond the lifetime of a loan.
+Optional Boost.Ext SML integration has been validated under:
 
-The long-term direction is for network and IPC paths to operate primarily on borrowed ownership-aware views rather than mutable shared buffers.
-
----
-
-## Web-Oriented Capability Experiments
-
-One of the most interesting directions currently under exploration is treating web requests as typed capabilities rather than raw socket byte streams.
-
-Conceptually:
-
-```cpp
-auto id = request.params.require<UserId>("id");
-
-return request.respond(
-  Status::ok,
-  Json{{"id", id}}
-);
+```text
+-ffreestanding
+-fno-exceptions
+-fno-rtti
+-nostdlib
 ```
 
-A `WebRequest` capability would expose:
+making compile-time declarative state machines a viable implementation tool.
 
-* URI views
-* typed route/query parameters
-* header views
-* content type information
-* request body loans
-* bounded response authority
+State machines describe transitions.
 
-rather than mutable parser state and arbitrary socket access.
-
-The immediate implementation target is intentionally modest:
-
-* HTTP/1.1
-* keep-alive support
-* strong observability
-* capability-oriented routing
-
-before exploring more advanced transport concerns.
+They do not own resources, memory, I/O, or capabilities.
 
 ---
 
 ## Locality and Scheduling
 
-The scheduler direction currently favors locality over aggressive balancing.
+Moonshot currently favors locality over aggressive balancing.
 
-Modern multicore systems increasingly behave like small distributed systems sharing a motherboard:
+Modern multicore systems increasingly resemble small distributed systems sharing a motherboard:
 
 * cache ownership matters
+* memory locality matters
 * lock contention matters
 * cross-core coordination is expensive
-* memory locality matters
 
-The long-term direction is therefore biased toward:
+The long-term direction favors:
 
-* per-core execution locality
-* message passing over shared mutation
+* per-core locality
 * explicit ownership transfer
-* minimizing cross-core synchronization
+* message passing
+* minimizing synchronization
 
-The current belief is that preserving locality and ownership boundaries is often more important than aggressively redistributing work across cores.
+Early scheduling is intentionally simple.
+
+The current model assumes cooperative suspension at capability boundaries with watchdog-based enforcement for pathological CPU consumers.
+
+---
+
+## Observability
+
+Observability is considered a core system feature rather than an afterthought.
+
+Moonshot currently exports metrics through a custom Ethernet protocol and host-side Prometheus bridge.
+
+Metrics already include:
+
+* ingress counts
+* invocation counts
+* suspend/resume counts
+* response counts
+* lifecycle violations
+
+The long-term goal is for causality, ownership, and execution flow to be directly observable through the runtime model.
 
 ---
 
 ## Testing Philosophy
 
-The intention is for the majority of kernel policy and ownership logic to compile as normal hosted C++ wherever possible.
+Moonshot attempts to keep hardware-facing code thin.
 
-Hardware-facing code should remain thin.
+The majority of policy logic should compile and execute as normal hosted C++ wherever practical.
 
-The goal is for:
+This includes:
 
-* allocators
-* capability tables
-* IPC semantics
-* parsers
+* protocol parsers
+* lifecycle management
+* timer queues
+* capability semantics
 * ownership systems
-* scheduling logic
-* protocol machinery
+* scheduling policy
+* protocol state machines
 
-to remain testable outside full-system emulation whenever practical.
+Catch2 coverage is preferred for policy validation.
 
-QEMU integration tests are still expected, but should not be the only validation strategy.
+QEMU remains important for integration testing, but should not be the only validation strategy.
 
 ---
 
-## Current State
+# Long-Term Direction
 
-Moonshot is still extremely early.
+Moonshot is exploring whether a capability-oriented, invocation-driven execution model can provide:
 
-The kernel can currently:
+* simpler reasoning
+* stronger ownership guarantees
+* better observability
+* explicit causality
+* improved locality
+* reduced accidental complexity
 
-* boot
-* establish memory management
-* load and execute a simple userspace ELF
-* experiment with capability-oriented execution concepts
+without inheriting large portions of the traditional POSIX process and file descriptor model.
 
-Most of the difficult work remains ahead:
+Whether those goals ultimately succeed remains an open question.
 
-* isolation boundaries
-* scheduling
-* IPC semantics
-* networking
-* TLS
-* capability lifecycle management
-* observability
-* userspace runtime design
-* testing infrastructure
-* storage systems
-
-The current focus is validating foundational execution and ownership models before expanding system surface area.
+The project exists to find out.
