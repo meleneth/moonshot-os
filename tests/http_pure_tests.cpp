@@ -7,6 +7,7 @@
 #include "metrics.hpp"
 #include "ring_buffer.hpp"
 #include "tcp_fsm.hpp"
+#include "tcp_segment.hpp"
 
 #include <array>
 #include <cstdint>
@@ -21,7 +22,7 @@ moonshot::ByteSpan span(const char* text, size_t size) {
     return moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(text), size);
 }
 
-tcp_fsm::TcpSegmentView tcp_segment(tcp_fsm::TcpSeq seq, tcp_fsm::TcpSeq ack, tcp_fsm::TcpFlags flags) {
+tcp_fsm::TcpSegmentView tcp_fsm_segment(tcp_fsm::TcpSeq seq, tcp_fsm::TcpSeq ack, tcp_fsm::TcpFlags flags) {
     return tcp_fsm::TcpSegmentView{
         .src_port = 49152,
         .dst_port = 80,
@@ -268,7 +269,7 @@ TEST_CASE("Metrics frame payload is little-endian and explicit") {
 
 TEST_CASE("TCP SYN in Listen sends SYN-ACK and enters SynReceived") {
     tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Listen);
-    tcp_fsm::TcpSegmentView syn = tcp_segment(
+    tcp_fsm::TcpSegmentView syn = tcp_fsm_segment(
         tcp_fsm::TcpSeq{.value = 100},
         tcp_fsm::TcpSeq{.value = 0},
         tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false}
@@ -290,7 +291,7 @@ TEST_CASE("TCP ACK in SynReceived enters Established and publishes accepted") {
     tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::SynReceived);
     conn.local_seq = tcp_fsm::TcpSeq{.value = 4097};
     conn.remote_seq_next = tcp_fsm::TcpSeq{.value = 101};
-    tcp_fsm::TcpSegmentView ack = tcp_segment(
+    tcp_fsm::TcpSegmentView ack = tcp_fsm_segment(
         tcp_fsm::TcpSeq{.value = 101},
         tcp_fsm::TcpSeq{.value = 4097},
         tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
@@ -308,7 +309,7 @@ TEST_CASE("TCP in-order payload in Established publishes readable and sends ACK"
     const uint8_t payload[] = {'o', 'k'};
     tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Established);
     conn.remote_seq_next = tcp_fsm::TcpSeq{.value = 101};
-    tcp_fsm::TcpSegmentView data = tcp_segment(
+    tcp_fsm::TcpSegmentView data = tcp_fsm_segment(
         tcp_fsm::TcpSeq{.value = 101},
         tcp_fsm::TcpSeq{.value = 4097},
         tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = true, .ack = true, .urg = false}
@@ -329,7 +330,7 @@ TEST_CASE("TCP out-of-order payload is dropped") {
     const uint8_t payload[] = {'x'};
     tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Established);
     conn.remote_seq_next = tcp_fsm::TcpSeq{.value = 101};
-    tcp_fsm::TcpSegmentView data = tcp_segment(
+    tcp_fsm::TcpSegmentView data = tcp_fsm_segment(
         tcp_fsm::TcpSeq{.value = 102},
         tcp_fsm::TcpSeq{.value = 4097},
         tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = true, .ack = true, .urg = false}
@@ -348,7 +349,7 @@ TEST_CASE("TCP out-of-order payload is dropped") {
 TEST_CASE("TCP FIN in Established enters CloseWait and publishes closed-by-peer") {
     tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Established);
     conn.remote_seq_next = tcp_fsm::TcpSeq{.value = 101};
-    tcp_fsm::TcpSegmentView fin = tcp_segment(
+    tcp_fsm::TcpSegmentView fin = tcp_fsm_segment(
         tcp_fsm::TcpSeq{.value = 101},
         tcp_fsm::TcpSeq{.value = 4097},
         tcp_fsm::TcpFlags{.fin = true, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
@@ -366,7 +367,7 @@ TEST_CASE("TCP FIN in Established enters CloseWait and publishes closed-by-peer"
 
 TEST_CASE("TCP non-SYN in Listen is dropped") {
     tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Listen);
-    tcp_fsm::TcpSegmentView ack = tcp_segment(
+    tcp_fsm::TcpSegmentView ack = tcp_fsm_segment(
         tcp_fsm::TcpSeq{.value = 100},
         tcp_fsm::TcpSeq{.value = 0},
         tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
@@ -377,4 +378,117 @@ TEST_CASE("TCP non-SYN in Listen is dropped") {
     CHECK(conn.state == tcp_fsm::TcpConnectionState::Listen);
     REQUIRE(result.action_count == 1);
     CHECK(result.actions[0].kind == tcp_fsm::TcpActionKind::Drop);
+}
+
+TEST_CASE("TCP segment parser exposes header fields and borrowed payload view") {
+    const uint8_t bytes[] = {
+        0xc0, 0x00, 0x00, 0x50,
+        0x01, 0x02, 0x03, 0x04,
+        0x05, 0x06, 0x07, 0x08,
+        0x50, 0x18, 0x12, 0x34,
+        0xab, 0xcd, 0x00, 0x00,
+        'o', 'k',
+    };
+    tcp_segment::ParsedSegment parsed{};
+
+    REQUIRE(tcp_segment::parse_segment(bytes, sizeof(bytes), &parsed) == tcp_segment::ParseResult::Ok);
+
+    CHECK(parsed.view.src_port == 49152);
+    CHECK(parsed.view.dst_port == 80);
+    CHECK(parsed.view.seq.value == 0x01020304);
+    CHECK(parsed.view.ack.value == 0x05060708);
+    CHECK(parsed.view.flags.psh);
+    CHECK(parsed.view.flags.ack);
+    CHECK_FALSE(parsed.view.flags.syn);
+    CHECK(parsed.view.window == 0x1234);
+    CHECK(parsed.checksum == 0xabcd);
+    CHECK(parsed.header_length == tcp_segment::TCP_MIN_HEADER_SIZE);
+    CHECK(parsed.options == nullptr);
+    REQUIRE(parsed.view.payload_length == 2);
+    REQUIRE(parsed.view.payload == bytes + tcp_segment::TCP_MIN_HEADER_SIZE);
+    CHECK(parsed.view.payload[0] == 'o');
+    CHECK(parsed.view.payload[1] == 'k');
+}
+
+TEST_CASE("TCP segment parser validates data offset bounds") {
+    uint8_t too_small[tcp_segment::TCP_MIN_HEADER_SIZE]{};
+    too_small[12] = 0x40;
+    tcp_segment::ParsedSegment parsed{};
+    CHECK(tcp_segment::parse_segment(too_small, sizeof(too_small), &parsed) == tcp_segment::ParseResult::HeaderTooSmall);
+
+    uint8_t truncated[tcp_segment::TCP_MIN_HEADER_SIZE]{};
+    truncated[12] = 0x60;
+    CHECK(tcp_segment::parse_segment(truncated, sizeof(truncated), &parsed) == tcp_segment::ParseResult::HeaderTruncated);
+
+    CHECK(tcp_segment::parse_segment(nullptr, sizeof(truncated), &parsed) == tcp_segment::ParseResult::NullInput);
+    CHECK(tcp_segment::parse_segment(truncated, sizeof(truncated), nullptr) == tcp_segment::ParseResult::NullOutput);
+}
+
+TEST_CASE("TCP segment builder writes header options and payload") {
+    const uint8_t options[] = {0x02, 0x04, 0x05, 0xb4};
+    const uint8_t payload[] = {'h', 'i'};
+    uint8_t bytes[32]{};
+    const tcp_segment::BuildRequest request{
+        .src_port = 80,
+        .dst_port = 49152,
+        .seq = tcp_fsm::TcpSeq{.value = 0x01020304},
+        .ack = tcp_fsm::TcpSeq{.value = 0x05060708},
+        .flags = tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = true, .urg = false},
+        .window = 0x2000,
+        .checksum = 0x9876,
+        .urgent_pointer = 0,
+        .options = options,
+        .options_length = sizeof(options),
+        .payload = payload,
+        .payload_length = sizeof(payload),
+    };
+
+    const tcp_segment::BuildOutput built = tcp_segment::build_segment(request, bytes, sizeof(bytes));
+
+    REQUIRE(built.result == tcp_segment::BuildResult::Ok);
+    REQUIRE(built.size == 26);
+    CHECK(bytes[0] == 0x00);
+    CHECK(bytes[1] == 0x50);
+    CHECK(bytes[2] == 0xc0);
+    CHECK(bytes[3] == 0x00);
+    CHECK(bytes[12] == 0x60);
+    CHECK(bytes[13] == 0x12);
+    CHECK(bytes[14] == 0x20);
+    CHECK(bytes[15] == 0x00);
+    CHECK(bytes[16] == 0x98);
+    CHECK(bytes[17] == 0x76);
+    CHECK(bytes[20] == 0x02);
+    CHECK(bytes[23] == 0xb4);
+    CHECK(bytes[24] == 'h');
+    CHECK(bytes[25] == 'i');
+}
+
+TEST_CASE("TCP segment builder rejects malformed shapes without writing past capacity") {
+    uint8_t bytes[20]{};
+    const uint8_t payload[] = {'x'};
+    tcp_segment::BuildRequest request{
+        .src_port = 1,
+        .dst_port = 2,
+        .seq = tcp_fsm::TcpSeq{.value = 3},
+        .ack = tcp_fsm::TcpSeq{.value = 4},
+        .flags = tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false},
+        .window = 5,
+        .checksum = 0,
+        .urgent_pointer = 0,
+        .options = nullptr,
+        .options_length = 2,
+        .payload = nullptr,
+        .payload_length = 0,
+    };
+
+    CHECK(tcp_segment::build_segment(request, bytes, sizeof(bytes)).result == tcp_segment::BuildResult::InvalidOptionsLength);
+
+    request.options_length = 0;
+    request.payload = nullptr;
+    request.payload_length = sizeof(payload);
+    CHECK(tcp_segment::build_segment(request, bytes, sizeof(bytes)).result == tcp_segment::BuildResult::InvalidPayload);
+
+    request.payload = payload;
+    CHECK(tcp_segment::build_segment(request, bytes, sizeof(bytes)).result == tcp_segment::BuildResult::BufferTooSmall);
+    CHECK(tcp_segment::build_segment(request, nullptr, sizeof(bytes)).result == tcp_segment::BuildResult::NullOutput);
 }
