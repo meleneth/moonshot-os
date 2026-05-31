@@ -223,21 +223,6 @@ bool enqueue_request_line(const char* line, uint64_t size) {
     return request.valid;
 }
 
-bool append_network_response_bytes(const uint8_t* bytes, uint64_t size) {
-    if (!request_has_tcp_connection || network_response.overflow) {
-        return false;
-    }
-    return http_response_buffer::append_bytes(network_response, bytes, size);
-}
-
-bool append_network_response_cstr(const char* text) {
-    uint64_t size = 0;
-    while (text[size] != '\0') {
-        ++size;
-    }
-    return append_network_response_bytes(reinterpret_cast<const uint8_t*>(text), size);
-}
-
 bool append_network_response_header(moonshot::ByteSpan name, moonshot::ByteSpan value) {
     if (!request_has_tcp_connection || network_response.overflow) {
         return false;
@@ -257,6 +242,24 @@ bool finish_network_response() {
         return !network_response.overflow;
     }
     return http_response_buffer::finish(network_response);
+}
+
+void log_network_response_finish() {
+    serial::write("HTTP network response Content-Length ");
+    if (network_response.overflow) {
+        serial::write("overflow/rejected");
+    } else if (network_response.content_length_state == http_response_buffer::ContentLengthState::Generated) {
+        serial::write("generated");
+    } else if (network_response.content_length_state == http_response_buffer::ContentLengthState::Preserved) {
+        serial::write("preserved");
+    } else {
+        serial::write("absent");
+    }
+    serial::write(" body_len ");
+    serial::write_hex(network_response.body_size);
+    serial::write(" serialized_len ");
+    serial::write_hex(network_response.size);
+    serial::write("\n");
 }
 
 bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::HttpIngressSource source) {
@@ -509,14 +512,14 @@ uint64_t handle_http_event(uint64_t selector, uint64_t arg0) {
 
 void write_status(uint64_t status) {
     serial::write("HTTP/1.1 ");
-    append_network_response_cstr("HTTP/1.1 ");
     if (status == 200) {
         serial::write("200 OK\n");
-        append_network_response_cstr("200 OK\n");
     } else {
         serial::write_hex(status);
         serial::write(" Unknown\n");
-        append_network_response_cstr("Unknown\n");
+    }
+    if (request_has_tcp_connection && !http_response_buffer::append_status(network_response, status)) {
+        serial::write("HTTP network response status append overflow/rejected\n");
     }
 }
 
@@ -665,6 +668,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         }
         if (request_has_tcp_connection) {
             finish_network_response();
+            log_network_response_finish();
             if (network_response.overflow) {
                 serial::write("HTTP network response too large; not sending TCP response\n");
             } else {

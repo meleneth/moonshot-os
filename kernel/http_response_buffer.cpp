@@ -72,6 +72,10 @@ bool append_generated_content_length(ResponseBuffer& buffer) {
     const bool ok = insert_bytes(buffer, offset, line, line_size);
     if (ok && buffer.separator_written) {
         buffer.header_end += line_size;
+        buffer.content_length_state = ContentLengthState::Generated;
+    }
+    if (ok && !buffer.separator_written) {
+        buffer.content_length_state = ContentLengthState::Generated;
     }
     return ok;
 }
@@ -99,6 +103,7 @@ void reset(ResponseBuffer& buffer, uint8_t* data, uint64_t capacity) {
     buffer.overflow = false;
     buffer.has_content_length = false;
     buffer.separator_written = false;
+    buffer.content_length_state = ContentLengthState::None;
 }
 
 bool append_bytes(ResponseBuffer& buffer, const uint8_t* bytes, uint64_t size) {
@@ -124,9 +129,20 @@ bool append_cstr(ResponseBuffer& buffer, const char* text) {
     return append_bytes(buffer, reinterpret_cast<const uint8_t*>(text), cstr_size(text));
 }
 
+bool append_status(ResponseBuffer& buffer, uint64_t status) {
+    if (!append_cstr(buffer, "HTTP/1.1 ")) {
+        return false;
+    }
+    if (status == 200) {
+        return append_cstr(buffer, "200 OK\n");
+    }
+    return append_cstr(buffer, "Unknown\n");
+}
+
 bool append_header(ResponseBuffer& buffer, moonshot::ByteSpan name, moonshot::ByteSpan value) {
     if (header_name_is_content_length(name)) {
         buffer.has_content_length = true;
+        buffer.content_length_state = ContentLengthState::Preserved;
     }
     return append_bytes(buffer, name.data, name.size)
         && append_cstr(buffer, ": ")

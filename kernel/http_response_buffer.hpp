@@ -6,6 +6,12 @@
 
 namespace http_response_buffer {
 
+enum class ContentLengthState : uint8_t {
+    None,
+    Generated,
+    Preserved,
+};
+
 struct ResponseBuffer {
     uint8_t* data;
     uint64_t capacity;
@@ -15,11 +21,13 @@ struct ResponseBuffer {
     bool overflow;
     bool has_content_length;
     bool separator_written;
+    ContentLengthState content_length_state;
 };
 
 void reset(ResponseBuffer& buffer, uint8_t* data, uint64_t capacity);
 bool append_bytes(ResponseBuffer& buffer, const uint8_t* bytes, uint64_t size);
 bool append_cstr(ResponseBuffer& buffer, const char* text);
+bool append_status(ResponseBuffer& buffer, uint64_t status);
 bool append_header(ResponseBuffer& buffer, moonshot::ByteSpan name, moonshot::ByteSpan value);
 bool append_body(ResponseBuffer& buffer, const uint8_t* bytes, uint64_t size);
 bool finish(ResponseBuffer& buffer);

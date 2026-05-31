@@ -448,13 +448,14 @@ TEST_CASE("HTTP response buffer adds content length for simple response") {
     http_response_buffer::ResponseBuffer buffer{};
     http_response_buffer::reset(buffer, storage, sizeof(storage));
 
-    REQUIRE(http_response_buffer::append_cstr(buffer, "HTTP/1.1 200 OK\n"));
+    REQUIRE(http_response_buffer::append_status(buffer, 200));
     REQUIRE(http_response_buffer::append_header(buffer, span("content-type", 12), span("text/plain", 10)));
     REQUIRE(http_response_buffer::append_body(buffer, reinterpret_cast<const uint8_t*>("hello"), 5));
     REQUIRE(http_response_buffer::finish(buffer));
 
     CHECK_FALSE(buffer.overflow);
     CHECK(buffer.body_size == 5);
+    CHECK(buffer.content_length_state == http_response_buffer::ContentLengthState::Generated);
     CHECK(bytes_match(
         buffer.data,
         buffer.size,
@@ -471,11 +472,12 @@ TEST_CASE("HTTP response buffer adds zero content length for empty body") {
     http_response_buffer::ResponseBuffer buffer{};
     http_response_buffer::reset(buffer, storage, sizeof(storage));
 
-    REQUIRE(http_response_buffer::append_cstr(buffer, "HTTP/1.1 200 OK\n"));
+    REQUIRE(http_response_buffer::append_status(buffer, 200));
     REQUIRE(http_response_buffer::finish(buffer));
 
     CHECK_FALSE(buffer.overflow);
     CHECK(buffer.body_size == 0);
+    CHECK(buffer.content_length_state == http_response_buffer::ContentLengthState::Generated);
     CHECK(bytes_match(
         buffer.data,
         buffer.size,
@@ -490,13 +492,14 @@ TEST_CASE("HTTP response buffer counts multi-write bodies") {
     http_response_buffer::ResponseBuffer buffer{};
     http_response_buffer::reset(buffer, storage, sizeof(storage));
 
-    REQUIRE(http_response_buffer::append_cstr(buffer, "HTTP/1.1 200 OK\n"));
+    REQUIRE(http_response_buffer::append_status(buffer, 200));
     REQUIRE(http_response_buffer::append_body(buffer, reinterpret_cast<const uint8_t*>("abc"), 3));
     REQUIRE(http_response_buffer::append_body(buffer, reinterpret_cast<const uint8_t*>("def"), 3));
     REQUIRE(http_response_buffer::finish(buffer));
 
     CHECK_FALSE(buffer.overflow);
     CHECK(buffer.body_size == 6);
+    CHECK(buffer.content_length_state == http_response_buffer::ContentLengthState::Generated);
     CHECK(bytes_match(
         buffer.data,
         buffer.size,
@@ -512,13 +515,14 @@ TEST_CASE("HTTP response buffer preserves explicit content length") {
     http_response_buffer::ResponseBuffer buffer{};
     http_response_buffer::reset(buffer, storage, sizeof(storage));
 
-    REQUIRE(http_response_buffer::append_cstr(buffer, "HTTP/1.1 200 OK\n"));
+    REQUIRE(http_response_buffer::append_status(buffer, 200));
     REQUIRE(http_response_buffer::append_header(buffer, span("Content-Length", 14), span("99", 2)));
     REQUIRE(http_response_buffer::append_body(buffer, reinterpret_cast<const uint8_t*>("hello"), 5));
     REQUIRE(http_response_buffer::finish(buffer));
 
     CHECK_FALSE(buffer.overflow);
     CHECK(buffer.has_content_length);
+    CHECK(buffer.content_length_state == http_response_buffer::ContentLengthState::Preserved);
     CHECK(bytes_match(
         buffer.data,
         buffer.size,
@@ -526,6 +530,36 @@ TEST_CASE("HTTP response buffer preserves explicit content length") {
         "Content-Length: 99\n"
         "\n"
         "hello"
+    ));
+}
+
+TEST_CASE("EventPort HTTP response sequence serializes generated content length") {
+    uint8_t storage[256]{};
+    http_response_buffer::ResponseBuffer buffer{};
+    http_response_buffer::reset(buffer, storage, sizeof(storage));
+
+    const moonshot::ByteSpan body[] = {
+        span("method=", 7),
+        span("GET", 3),
+        span("\n", 1),
+    };
+
+    REQUIRE(http_response_buffer::append_status(buffer, 200));
+    REQUIRE(http_response_buffer::append_header(buffer, span("content-type", 12), span("text/plain", 10)));
+    for (const moonshot::ByteSpan part : body) {
+        REQUIRE(http_response_buffer::append_body(buffer, part.data, part.size));
+    }
+    REQUIRE(http_response_buffer::finish(buffer));
+
+    CHECK(buffer.content_length_state == http_response_buffer::ContentLengthState::Generated);
+    CHECK(bytes_match(
+        buffer.data,
+        buffer.size,
+        "HTTP/1.1 200 OK\n"
+        "content-type: text/plain\n"
+        "content-length: 11\n"
+        "\n"
+        "method=GET\n"
     ));
 }
 
@@ -559,13 +593,74 @@ TEST_CASE("TCP HTTP response payload can carry generated content length") {
     uint8_t storage[128]{};
     http_response_buffer::ResponseBuffer buffer{};
     http_response_buffer::reset(buffer, storage, sizeof(storage));
-    REQUIRE(http_response_buffer::append_cstr(buffer, "HTTP/1.1 200 OK\n"));
+    REQUIRE(http_response_buffer::append_status(buffer, 200));
     REQUIRE(http_response_buffer::append_header(buffer, span("content-type", 12), span("text/plain", 10)));
     REQUIRE(http_response_buffer::append_body(buffer, reinterpret_cast<const uint8_t*>("hello"), 5));
     REQUIRE(http_response_buffer::finish(buffer));
 
     const net_dispatch::NetDispatchResult result =
-        net_dispatch::net_send_tcp_payload(stack, 0, buffer.data, buffer.size);
+        net_dispatch::net_send_tcp_payload_and_close(stack, 0, buffer.data, buffer.size);
+
+    const size_t action = first_transmit_action(result);
+    REQUIRE(action != static_cast<size_t>(-1));
+    const net_dispatch::NetAction& tx = result.actions[action];
+    CHECK(tx.tcp_kind == tcp_fsm::TcpActionKind::CloseConnection);
+    CHECK(tx.payload_length == buffer.size);
+    ethernet::EthernetFrameView frame{};
+    REQUIRE(ethernet::parse_ethernet_frame(result.frames[tx.frame_index].bytes, tx.frame_size, &frame) ==
+            ethernet::ParseResult::Ok);
+    ipv4_route::Ipv4PacketView ipv4{};
+    REQUIRE(ipv4_route::parse_packet(frame.payload, frame.payload_length, &ipv4) == ipv4_route::ParseResult::Ok);
+    tcp_segment::ParsedSegment tcp{};
+    REQUIRE(tcp_segment::parse_segment(ipv4.payload, ipv4.payload_length, &tcp) == tcp_segment::ParseResult::Ok);
+    CHECK(bytes_match(
+        tcp.view.payload,
+        tcp.view.payload_length,
+        "HTTP/1.1 200 OK\n"
+        "content-type: text/plain\n"
+        "content-length: 5\n"
+        "\n"
+        "hello"
+    ));
+}
+
+TEST_CASE("TCP HTTP response payload preserves explicit content length") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    stack.arp_cache.entries[0] = arp::ArpCacheEntry{
+        .ip = remote_ip,
+        .mac = remote_mac,
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+    stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+        .local_ip = local_ip,
+        .remote_ip = remote_ip,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::Established,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 101},
+            .trace_id = 1,
+        },
+    };
+
+    uint8_t storage[128]{};
+    http_response_buffer::ResponseBuffer buffer{};
+    http_response_buffer::reset(buffer, storage, sizeof(storage));
+    REQUIRE(http_response_buffer::append_status(buffer, 200));
+    REQUIRE(http_response_buffer::append_header(buffer, span("Content-Length", 14), span("99", 2)));
+    REQUIRE(http_response_buffer::append_body(buffer, reinterpret_cast<const uint8_t*>("hello"), 5));
+    REQUIRE(http_response_buffer::finish(buffer));
+
+    const net_dispatch::NetDispatchResult result =
+        net_dispatch::net_send_tcp_payload_and_close(stack, 0, buffer.data, buffer.size);
 
     const size_t action = first_transmit_action(result);
     REQUIRE(action != static_cast<size_t>(-1));
@@ -581,8 +676,7 @@ TEST_CASE("TCP HTTP response payload can carry generated content length") {
         tcp.view.payload,
         tcp.view.payload_length,
         "HTTP/1.1 200 OK\n"
-        "content-type: text/plain\n"
-        "content-length: 5\n"
+        "Content-Length: 99\n"
         "\n"
         "hello"
     ));
