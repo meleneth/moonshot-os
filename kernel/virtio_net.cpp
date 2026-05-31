@@ -490,12 +490,42 @@ void handle_tcp_readable_action(const net_dispatch::NetAction& action) {
     serial::write(submitted ? "accepted\n" : "rejected\n");
 }
 
+const char* tcp_state_name(tcp_fsm::TcpConnectionState state) {
+    switch (state) {
+    case tcp_fsm::TcpConnectionState::Closed:
+        return "Closed";
+    case tcp_fsm::TcpConnectionState::Listen:
+        return "Listen";
+    case tcp_fsm::TcpConnectionState::SynReceived:
+        return "SynReceived";
+    case tcp_fsm::TcpConnectionState::Established:
+        return "Established";
+    case tcp_fsm::TcpConnectionState::CloseWait:
+        return "CloseWait";
+    case tcp_fsm::TcpConnectionState::LastAck:
+        return "LastAck";
+    case tcp_fsm::TcpConnectionState::TimeWait:
+        return "TimeWait";
+    }
+    return "Unknown";
+}
+
 void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
     for (size_t i = 0; i < result.action_count; ++i) {
         const net_dispatch::NetAction& action = result.actions[i];
         if (action.kind == net_dispatch::NetActionKind::TransmitFrame &&
             action.frame_index < result.frame_count) {
             send_ethernet_frame(result.frames[action.frame_index].bytes, action.frame_size);
+        } else if (action.kind == net_dispatch::NetActionKind::TcpConnectionAllocated) {
+            serial::write("virtio-net TCP allocated connection ");
+            serial::write_hex(action.connection_index);
+            serial::write("\n");
+        } else if (action.kind == net_dispatch::NetActionKind::TcpConnectionReleased) {
+            serial::write("virtio-net TCP released connection ");
+            serial::write_hex(action.connection_index);
+            serial::write("\n");
+        } else if (action.kind == net_dispatch::NetActionKind::TcpNoCapacity) {
+            serial::write("virtio-net TCP accept failed: no free connection slots\n");
         } else if (action.kind == net_dispatch::NetActionKind::PublishTcpAccepted) {
             serial::write("virtio-net TCP endpoint accepted connection ");
             serial::write_hex(action.connection_index);
@@ -507,8 +537,12 @@ void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
             serial::write_hex(action.connection_index);
             serial::write(" from ");
             serial::write_hex(static_cast<uint64_t>(action.from));
+            serial::write(" ");
+            serial::write(tcp_state_name(action.from));
             serial::write(" to ");
             serial::write_hex(static_cast<uint64_t>(action.to));
+            serial::write(" ");
+            serial::write(tcp_state_name(action.to));
             if (action.to == tcp_fsm::TcpConnectionState::Established) {
                 serial::write(" established");
             }
@@ -862,7 +896,7 @@ bool send_tcp_http_response(size_t connection_index, const uint8_t* payload, uin
     serial::write_hex(payload_length);
     serial::write("\n");
 
-    const net_dispatch::NetDispatchResult result = net_dispatch::net_send_tcp_payload(
+    const net_dispatch::NetDispatchResult result = net_dispatch::net_send_tcp_payload_and_close(
         net_stack,
         connection_index,
         payload,

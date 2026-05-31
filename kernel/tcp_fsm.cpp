@@ -162,4 +162,31 @@ TcpStepResult tcp_step(TcpConnection& conn, const TcpSegmentView& seg) {
     return result;
 }
 
+TcpStepResult tcp_close_after_send(TcpConnection& conn) {
+    TcpStepResult result{};
+    switch (conn.state) {
+    case TcpConnectionState::Established:
+        // TODO: keep this in FIN_WAIT/TIME_WAIT until a TCP timer wheel exists.
+        transition_to(result, conn, TcpConnectionState::TimeWait);
+        transition_to(result, conn, TcpConnectionState::Closed);
+        emit(result, TcpActionKind::CloseConnection);
+        return result;
+    case TcpConnectionState::CloseWait:
+        // TODO: wait for the peer ACK in LAST_ACK once retransmission timers exist.
+        transition_to(result, conn, TcpConnectionState::LastAck);
+        transition_to(result, conn, TcpConnectionState::Closed);
+        emit(result, TcpActionKind::CloseConnection);
+        return result;
+    case TcpConnectionState::Closed:
+    case TcpConnectionState::Listen:
+    case TcpConnectionState::SynReceived:
+    case TcpConnectionState::LastAck:
+    case TcpConnectionState::TimeWait:
+        break;
+    }
+
+    emit(result, TcpActionKind::Drop);
+    return result;
+}
+
 } // namespace tcp_fsm

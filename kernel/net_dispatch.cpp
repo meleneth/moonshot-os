@@ -34,6 +34,31 @@ void emit_drop(NetDispatchResult& result) {
     );
 }
 
+void emit_tcp_lifecycle_action(
+    NetDispatchResult& result,
+    NetActionKind kind,
+    tcp_fsm::TcpActionKind tcp_kind,
+    tcp_fsm::TcpConnectionState from,
+    tcp_fsm::TcpConnectionState to,
+    size_t connection_index
+) {
+    emit_action(
+        result,
+        NetAction{
+            .kind = kind,
+            .frame_index = NET_NO_FRAME_INDEX,
+            .frame_size = 0,
+            .tcp_kind = tcp_kind,
+            .from = from,
+            .to = to,
+            .connection_index = connection_index,
+            .listener_index = static_cast<size_t>(-1),
+            .payload = nullptr,
+            .payload_length = 0,
+        }
+    );
+}
+
 uint8_t* reserve_frame(NetDispatchResult& result, size_t* frame_index) {
     if (frame_index == nullptr || result.frame_count >= MAX_NET_FRAMES) {
         return nullptr;
@@ -276,6 +301,26 @@ void dispatch_tcp(
 
     const tcp_endpoint::TcpEndpointResult endpoint_result =
         tcp_endpoint::tcp_endpoint_receive(stack.tcp_endpoint, packet, tcp.view);
+    if (endpoint_result.kind == tcp_endpoint::ReceiveResultKind::NoCapacity) {
+        emit_tcp_lifecycle_action(
+            result,
+            NetActionKind::TcpNoCapacity,
+            tcp_fsm::TcpActionKind::Drop,
+            tcp_fsm::TcpConnectionState::Closed,
+            tcp_fsm::TcpConnectionState::Closed,
+            static_cast<size_t>(-1)
+        );
+    }
+    if (endpoint_result.allocated_connection) {
+        emit_tcp_lifecycle_action(
+            result,
+            NetActionKind::TcpConnectionAllocated,
+            tcp_fsm::TcpActionKind::Drop,
+            tcp_fsm::TcpConnectionState::Closed,
+            tcp_fsm::TcpConnectionState::Listen,
+            endpoint_result.connection_index
+        );
+    }
     for (size_t i = 0; i < endpoint_result.outbound_count; ++i) {
         emit_tcp_outbound(result, stack, endpoint_result.outbound[i]);
     }
@@ -369,11 +414,64 @@ NetDispatchResult net_receive_ethernet_frame(
     return result;
 }
 
-NetDispatchResult net_send_tcp_payload(
+namespace {
+
+bool can_send_tcp_payload(const tcp_endpoint::TcpConnectionSlot& slot, bool close_after_send) {
+    if (!slot.in_use) {
+        return false;
+    }
+    if (slot.connection.state == tcp_fsm::TcpConnectionState::Established) {
+        return true;
+    }
+    return close_after_send && slot.connection.state == tcp_fsm::TcpConnectionState::CloseWait;
+}
+
+void emit_tcp_close_result(
+    NetDispatchResult& result,
+    tcp_endpoint::TcpEndpoint& endpoint,
+    size_t connection_index
+) {
+    tcp_endpoint::TcpConnectionSlot& slot = endpoint.slots[connection_index];
+    const tcp_fsm::TcpStepResult close = tcp_fsm::tcp_close_after_send(slot.connection);
+    bool release = false;
+    for (size_t i = 0; i < close.action_count; ++i) {
+        const tcp_fsm::TcpAction& action = close.actions[i];
+        if (action.kind == tcp_fsm::TcpActionKind::ObserveTransition) {
+            emit_tcp_lifecycle_action(
+                result,
+                NetActionKind::ObserveTransition,
+                action.kind,
+                action.from,
+                action.to,
+                connection_index
+            );
+        } else if (action.kind == tcp_fsm::TcpActionKind::CloseConnection) {
+            release = true;
+        } else if (action.kind == tcp_fsm::TcpActionKind::Drop) {
+            emit_drop(result);
+        }
+    }
+
+    if (release) {
+        if (tcp_endpoint::tcp_endpoint_release_connection(endpoint, connection_index)) {
+            emit_tcp_lifecycle_action(
+                result,
+                NetActionKind::TcpConnectionReleased,
+                tcp_fsm::TcpActionKind::CloseConnection,
+                tcp_fsm::TcpConnectionState::Closed,
+                tcp_fsm::TcpConnectionState::Closed,
+                connection_index
+            );
+        }
+    }
+}
+
+NetDispatchResult send_tcp_payload(
     NetStack& stack,
     size_t connection_index,
     const uint8_t* payload,
-    uint32_t payload_length
+    uint32_t payload_length,
+    bool close_after_send
 ) {
     NetDispatchResult result{};
     constexpr uint32_t MAX_IPV4_PACKET_SIZE =
@@ -395,7 +493,7 @@ NetDispatchResult net_send_tcp_payload(
     }
 
     tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[connection_index];
-    if (!slot.in_use || slot.connection.state != tcp_fsm::TcpConnectionState::Established) {
+    if (!can_send_tcp_payload(slot, close_after_send)) {
         emit_drop(result);
         return result;
     }
@@ -419,10 +517,14 @@ NetDispatchResult net_send_tcp_payload(
         .payload = payload,
         .payload_length = payload_length,
     };
+    tcp_endpoint::TcpOutboundIntent send_intent = intent;
+    if (close_after_send) {
+        send_intent.flags.fin = true;
+    }
 
     uint8_t ipv4_packet[MAX_IPV4_PACKET_SIZE]{};
     const tcp_endpoint::PacketBuildOutput packet =
-        tcp_endpoint::build_ipv4_tcp_packet(intent, ipv4_packet, sizeof(ipv4_packet));
+        tcp_endpoint::build_ipv4_tcp_packet(send_intent, ipv4_packet, sizeof(ipv4_packet));
     if (packet.result != tcp_endpoint::PacketBuildResult::Ok) {
         emit_drop(result);
         return result;
@@ -433,6 +535,10 @@ NetDispatchResult net_send_tcp_payload(
     if (resolved.kind == arp::ArpResolutionKind::Resolved) {
         if (append_ipv4_frame(result, stack, resolved.destination_mac, ipv4_packet, packet.size)) {
             slot.connection.local_seq = tcp_fsm::seq_add(slot.connection.local_seq, payload_length);
+            if (close_after_send) {
+                slot.connection.local_seq = tcp_fsm::seq_add(slot.connection.local_seq, 1);
+                emit_tcp_close_result(result, stack.tcp_endpoint, connection_index);
+            }
         }
         return result;
     }
@@ -447,6 +553,26 @@ NetDispatchResult net_send_tcp_payload(
 
     emit_drop(result);
     return result;
+}
+
+} // namespace
+
+NetDispatchResult net_send_tcp_payload(
+    NetStack& stack,
+    size_t connection_index,
+    const uint8_t* payload,
+    uint32_t payload_length
+) {
+    return send_tcp_payload(stack, connection_index, payload, payload_length, false);
+}
+
+NetDispatchResult net_send_tcp_payload_and_close(
+    NetStack& stack,
+    size_t connection_index,
+    const uint8_t* payload,
+    uint32_t payload_length
+) {
+    return send_tcp_payload(stack, connection_index, payload, payload_length, true);
 }
 
 } // namespace net_dispatch

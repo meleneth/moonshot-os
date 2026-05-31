@@ -82,5 +82,6 @@ struct TcpStepResult {
 };
 
 TcpStepResult tcp_step(TcpConnection& conn, const TcpSegmentView& seg);
+TcpStepResult tcp_close_after_send(TcpConnection& conn);
 
 } // namespace tcp_fsm

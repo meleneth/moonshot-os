@@ -31,6 +31,9 @@ enum class NetActionKind {
     PublishTcpClosedByPeer,
     PublishUdpReadable,
     ObserveTransition,
+    TcpConnectionAllocated,
+    TcpConnectionReleased,
+    TcpNoCapacity,
     Drop,
 };
 
@@ -72,6 +75,13 @@ NetDispatchResult net_receive_ethernet_frame(
 );
 
 NetDispatchResult net_send_tcp_payload(
+    NetStack& stack,
+    size_t connection_index,
+    const uint8_t* payload,
+    uint32_t payload_length
+);
+
+NetDispatchResult net_send_tcp_payload_and_close(
     NetStack& stack,
     size_t connection_index,
     const uint8_t* payload,

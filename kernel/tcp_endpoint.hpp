@@ -47,6 +47,7 @@ struct TcpEndpointResult {
     TcpEventIntent events[MAX_TCP_EVENT_INTENTS];
     size_t event_count;
     size_t connection_index;
+    bool allocated_connection;
 };
 
 enum class PacketBuildResult {
@@ -82,6 +83,8 @@ TcpEndpointResult tcp_endpoint_receive(
     const ipv4_route::Ipv4PacketView& packet,
     const tcp_fsm::TcpSegmentView& tcp
 );
+
+bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index);
 
 PacketBuildOutput build_ipv4_tcp_packet(
     const TcpOutboundIntent& intent,

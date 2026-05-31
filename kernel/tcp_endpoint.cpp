@@ -213,6 +213,7 @@ TcpEndpointResult drop_result(ReceiveResultKind kind) {
         .events = {},
         .event_count = 0,
         .connection_index = NO_CONNECTION_INDEX,
+        .allocated_connection = false,
     };
 }
 
@@ -269,9 +270,18 @@ TcpEndpointResult tcp_endpoint_receive(
 
     TcpEndpointResult result = drop_result(ReceiveResultKind::Delivered);
     result.connection_index = slot_index;
+    result.allocated_connection = true;
     const tcp_fsm::TcpStepResult step = tcp_fsm::tcp_step(endpoint.slots[slot_index].connection, tcp);
     translate_actions(result, endpoint.slots[slot_index], step, slot_index);
     return result;
+}
+
+bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index) {
+    if (connection_index >= MAX_TCP_CONNECTIONS || !endpoint.slots[connection_index].in_use) {
+        return false;
+    }
+    endpoint.slots[connection_index] = TcpConnectionSlot{};
+    return true;
 }
 
 PacketBuildOutput build_ipv4_tcp_packet(
