@@ -40,6 +40,14 @@ struct TcpEventIntent {
     size_t connection_index;
 };
 
+enum class TcpReleaseReason {
+    FinalTxComplete,
+    ResetReceived,
+    TxAbort,
+    SynReceivedTimeout,
+    ClosedInvariant,
+};
+
 struct TcpEndpointResult {
     ReceiveResultKind kind;
     TcpOutboundIntent outbound[MAX_TCP_OUTBOUND_INTENTS];
@@ -48,6 +56,8 @@ struct TcpEndpointResult {
     size_t event_count;
     size_t connection_index;
     bool allocated_connection;
+    bool released_connection;
+    TcpReleaseReason release_reason;
 };
 
 enum class PacketBuildResult {
@@ -66,6 +76,9 @@ struct PacketBuildOutput {
 struct TcpConnectionSlot {
     bool in_use = false;
     bool close_after_tx_pending = false;
+    uint64_t age_ticks = 0;
+    uint64_t last_activity_tick = 0;
+    tcp_fsm::TcpActionKind last_event = tcp_fsm::TcpActionKind::Drop;
     ipv4_route::Ipv4Address local_ip;
     ipv4_route::Ipv4Address remote_ip;
     tcp_fsm::TcpConnection connection;
@@ -86,6 +99,9 @@ TcpEndpointResult tcp_endpoint_receive(
 );
 
 bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index);
+bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index, TcpReleaseReason reason);
+size_t tcp_endpoint_active_connection_count(const TcpEndpoint& endpoint);
+size_t tcp_endpoint_tick(TcpEndpoint& endpoint);
 
 PacketBuildOutput build_ipv4_tcp_packet(
     const TcpOutboundIntent& intent,

@@ -525,6 +525,87 @@ const char* tcp_state_name(tcp_fsm::TcpConnectionState state) {
     return "Unknown";
 }
 
+const char* tcp_action_name(tcp_fsm::TcpActionKind action) {
+    switch (action) {
+    case tcp_fsm::TcpActionKind::SendSynAck:
+        return "SendSynAck";
+    case tcp_fsm::TcpActionKind::SendAck:
+        return "SendAck";
+    case tcp_fsm::TcpActionKind::PublishAccepted:
+        return "PublishAccepted";
+    case tcp_fsm::TcpActionKind::PublishReadable:
+        return "PublishReadable";
+    case tcp_fsm::TcpActionKind::PublishClosedByPeer:
+        return "PublishClosedByPeer";
+    case tcp_fsm::TcpActionKind::CloseConnection:
+        return "CloseConnection";
+    case tcp_fsm::TcpActionKind::Drop:
+        return "Drop";
+    case tcp_fsm::TcpActionKind::Reset:
+        return "Reset";
+    case tcp_fsm::TcpActionKind::ObserveTransition:
+        return "ObserveTransition";
+    }
+    return "Unknown";
+}
+
+const char* tcp_release_reason_name(tcp_endpoint::TcpReleaseReason reason) {
+    switch (reason) {
+    case tcp_endpoint::TcpReleaseReason::FinalTxComplete:
+        return "final-tx-complete";
+    case tcp_endpoint::TcpReleaseReason::ResetReceived:
+        return "reset-received";
+    case tcp_endpoint::TcpReleaseReason::TxAbort:
+        return "tx-abort";
+    case tcp_endpoint::TcpReleaseReason::SynReceivedTimeout:
+        return "syn-received-timeout";
+    case tcp_endpoint::TcpReleaseReason::ClosedInvariant:
+        return "closed-invariant";
+    }
+    return "unknown";
+}
+
+void dump_tcp_slots() {
+    serial::write("virtio-net TCP slot dump active ");
+    serial::write_hex(tcp_endpoint::tcp_endpoint_active_connection_count(net_stack.tcp_endpoint));
+    serial::write("\n");
+    for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        const tcp_endpoint::TcpConnectionSlot& slot = net_stack.tcp_endpoint.slots[i];
+        serial::write("  slot ");
+        serial::write_hex(i);
+        serial::write(" in_use ");
+        serial::write_hex(slot.in_use ? 1 : 0);
+        serial::write(" state ");
+        serial::write(tcp_state_name(slot.connection.state));
+        serial::write(" local_port ");
+        serial::write_hex(slot.connection.local_port);
+        serial::write(" remote_ip ");
+        serial::write_hex(slot.remote_ip.value);
+        serial::write(" remote_port ");
+        serial::write_hex(slot.connection.remote_port);
+        serial::write(" seq ");
+        serial::write_hex(slot.connection.local_seq.value);
+        serial::write(" ack ");
+        serial::write_hex(slot.connection.remote_seq_next.value);
+        serial::write(" close_after_tx_pending ");
+        serial::write_hex(slot.close_after_tx_pending ? 1 : 0);
+        serial::write(" age ");
+        serial::write_hex(slot.age_ticks);
+        serial::write(" last_activity ");
+        serial::write_hex(slot.last_activity_tick);
+        serial::write(" last_event ");
+        serial::write(tcp_action_name(slot.last_event));
+        if (net.tx_closes_tcp_connection && net.tx_connection_index == i) {
+            serial::write(" tx_final_in_flight");
+        }
+        if (net.pending_tx && net.pending_tx_closes_tcp_connection && net.pending_tx_connection_index == i) {
+            serial::write(" pending_final_tx payload_len ");
+            serial::write_hex(net.pending_tx_payload_length);
+        }
+        serial::write("\n");
+    }
+}
+
 void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
     for (size_t i = 0; i < result.action_count; ++i) {
         const net_dispatch::NetAction& action = result.actions[i];
@@ -547,9 +628,12 @@ void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
         } else if (action.kind == net_dispatch::NetActionKind::TcpConnectionReleased) {
             serial::write("virtio-net TCP released connection ");
             serial::write_hex(action.connection_index);
+            serial::write(" reason ");
+            serial::write(tcp_release_reason_name(action.release_reason));
             serial::write("\n");
         } else if (action.kind == net_dispatch::NetActionKind::TcpNoCapacity) {
             serial::write("virtio-net TCP accept failed: no free connection slots\n");
+            dump_tcp_slots();
         } else if (action.kind == net_dispatch::NetActionKind::PublishTcpAccepted) {
             serial::write("virtio-net TCP endpoint accepted connection ");
             serial::write_hex(action.connection_index);
@@ -706,20 +790,52 @@ bool send_ethernet_frame(
             return true;
         }
         serial::write("virtio-net TX busy; dropping frame\n");
+        if (closes_tcp_connection) {
+            const net_dispatch::NetDispatchResult aborted = net_dispatch::net_tcp_abort_connection(
+                net_stack,
+                connection_index,
+                tcp_endpoint::TcpReleaseReason::TxAbort
+            );
+            handle_net_dispatch_result(aborted);
+        }
         return false;
     }
 
     constexpr uint32_t MIN_ETHERNET_FRAME_SIZE = 60;
     if (frame == nullptr) {
         serial::write("virtio-net TX null frame\n");
+        if (closes_tcp_connection) {
+            const net_dispatch::NetDispatchResult aborted = net_dispatch::net_tcp_abort_connection(
+                net_stack,
+                connection_index,
+                tcp_endpoint::TcpReleaseReason::TxAbort
+            );
+            handle_net_dispatch_result(aborted);
+        }
         return false;
     }
     if (frame_size < ETH_HEADER_SIZE) {
         serial::write("virtio-net TX frame too small\n");
+        if (closes_tcp_connection) {
+            const net_dispatch::NetDispatchResult aborted = net_dispatch::net_tcp_abort_connection(
+                net_stack,
+                connection_index,
+                tcp_endpoint::TcpReleaseReason::TxAbort
+            );
+            handle_net_dispatch_result(aborted);
+        }
         return false;
     }
     if (frame_size > FRAME_BUFFER_SIZE) {
         serial::write("virtio-net TX frame too large\n");
+        if (closes_tcp_connection) {
+            const net_dispatch::NetDispatchResult aborted = net_dispatch::net_tcp_abort_connection(
+                net_stack,
+                connection_index,
+                tcp_endpoint::TcpReleaseReason::TxAbort
+            );
+            handle_net_dispatch_result(aborted);
+        }
         return false;
     }
 
@@ -748,6 +864,12 @@ bool send_ethernet_frame(
         handle_net_dispatch_result(result);
         if (has_drop_action(result)) {
             serial::write("virtio-net TCP final TX submit rejected\n");
+            const net_dispatch::NetDispatchResult aborted = net_dispatch::net_tcp_abort_connection(
+                net_stack,
+                connection_index,
+                tcp_endpoint::TcpReleaseReason::TxAbort
+            );
+            handle_net_dispatch_result(aborted);
             return false;
         }
     }
@@ -971,6 +1093,8 @@ void poll_rx() {
 void net_progress_once() {
     if (!net.ready) return;
 
+    const net_dispatch::NetDispatchResult tick = net_dispatch::net_tcp_tick(net_stack);
+    handle_net_dispatch_result(tick);
     poll_tx_complete();
     flush_pending_tx();
     poll_rx();

@@ -48,6 +48,7 @@ struct NetAction {
     size_t listener_index;
     const uint8_t* payload;
     uint64_t payload_length;
+    tcp_endpoint::TcpReleaseReason release_reason;
 };
 
 struct NetFrame {
@@ -94,5 +95,11 @@ NetDispatchResult net_tcp_final_tx_submitted(
     uint32_t payload_length
 );
 NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_index);
+NetDispatchResult net_tcp_abort_connection(
+    NetStack& stack,
+    size_t connection_index,
+    tcp_endpoint::TcpReleaseReason reason
+);
+NetDispatchResult net_tcp_tick(NetStack& stack);
 
 } // namespace net_dispatch

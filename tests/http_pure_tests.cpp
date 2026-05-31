@@ -2596,6 +2596,147 @@ TEST_CASE("Repeated short TCP HTTP responses reuse connection slots after close"
     }
 }
 
+TEST_CASE("Burst TCP HTTP responses return to zero active connection slots") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
+    const uint8_t response[] = {'O', 'K'};
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    stack.arp_cache.entries[0] = arp::ArpCacheEntry{
+        .ip = remote_ip,
+        .mac = remote_mac,
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+    const ipv4_route::Ipv4PacketView packet = tcp_endpoint_packet(remote_ip, local_ip);
+
+    for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        const uint16_t remote_port = static_cast<uint16_t>(49152 + i);
+        const tcp_fsm::TcpSeq syn_seq{.value = static_cast<uint32_t>(100 + (i * 10))};
+        tcp_fsm::TcpSegmentView syn = tcp_fsm_segment(
+            syn_seq,
+            tcp_fsm::TcpSeq{.value = 0},
+            tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false}
+        );
+        syn.src_port = remote_port;
+        REQUIRE(tcp_endpoint::tcp_endpoint_receive(stack.tcp_endpoint, packet, syn).kind ==
+                tcp_endpoint::ReceiveResultKind::Delivered);
+
+        tcp_fsm::TcpSegmentView ack = tcp_fsm_segment(
+            tcp_fsm::seq_add(syn_seq, 1),
+            tcp_fsm::TcpSeq{.value = 0x1001},
+            tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
+        );
+        ack.src_port = remote_port;
+        REQUIRE(tcp_endpoint::tcp_endpoint_receive(stack.tcp_endpoint, packet, ack).kind ==
+                tcp_endpoint::ReceiveResultKind::Delivered);
+    }
+
+    CHECK(tcp_endpoint::tcp_endpoint_active_connection_count(stack.tcp_endpoint) == tcp_endpoint::MAX_TCP_CONNECTIONS);
+
+    for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        const net_dispatch::NetDispatchResult sent =
+            net_dispatch::net_send_tcp_payload_and_close(stack, i, response, sizeof(response));
+        const size_t tx_action = first_transmit_action(sent);
+        REQUIRE(tx_action != static_cast<size_t>(-1));
+        REQUIRE(net_dispatch::net_tcp_final_tx_submitted(
+                    stack,
+                    i,
+                    static_cast<uint32_t>(sent.actions[tx_action].payload_length)
+                ).action_count >= 1);
+    }
+
+    for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        const net_dispatch::NetDispatchResult completed = net_dispatch::net_tcp_final_tx_completed(stack, i);
+        bool released = false;
+        for (size_t j = 0; j < completed.action_count; ++j) {
+            released = released || completed.actions[j].kind == net_dispatch::NetActionKind::TcpConnectionReleased;
+        }
+        CHECK(released);
+    }
+    CHECK(tcp_endpoint::tcp_endpoint_active_connection_count(stack.tcp_endpoint) == 0);
+}
+
+TEST_CASE("SynReceived TCP slots are reaped after handshake timeout") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
+    const ipv4_route::Ipv4PacketView packet = tcp_endpoint_packet(remote, local);
+    const tcp_fsm::TcpSegmentView syn = tcp_fsm_segment(
+        tcp_fsm::TcpSeq{.value = 100},
+        tcp_fsm::TcpSeq{.value = 0},
+        tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false}
+    );
+    REQUIRE(tcp_endpoint::tcp_endpoint_receive(endpoint, packet, syn).kind == tcp_endpoint::ReceiveResultKind::Delivered);
+    CHECK(endpoint.slots[0].in_use);
+
+    size_t released = 0;
+    for (size_t i = 0; i < 200; ++i) {
+        released += tcp_endpoint::tcp_endpoint_tick(endpoint);
+    }
+
+    CHECK(released == 1);
+    CHECK_FALSE(endpoint.slots[0].in_use);
+    CHECK(endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::Closed);
+    CHECK(tcp_endpoint::tcp_endpoint_active_connection_count(endpoint) == 0);
+}
+
+TEST_CASE("Closed TCP slots are not counted as allocated and are released by invariant check") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
+    endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .local_ip = local,
+        .remote_ip = remote,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::Closed,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 101},
+            .trace_id = 1,
+        },
+    };
+
+    CHECK(tcp_endpoint::tcp_endpoint_active_connection_count(endpoint) == 0);
+    CHECK(tcp_endpoint::tcp_endpoint_tick(endpoint) == 1);
+    CHECK_FALSE(endpoint.slots[0].in_use);
+}
+
+TEST_CASE("Aborted final TCP TX releases the slot through canonical release path") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .close_after_tx_pending = true,
+        .local_ip = local_ip,
+        .remote_ip = remote_ip,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::LastAck,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1006},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 102},
+            .trace_id = 1,
+        },
+    };
+
+    const net_dispatch::NetDispatchResult aborted = net_dispatch::net_tcp_abort_connection(
+        stack,
+        0,
+        tcp_endpoint::TcpReleaseReason::TxAbort
+    );
+
+    CHECK_FALSE(stack.tcp_endpoint.slots[0].in_use);
+    REQUIRE(aborted.action_count == 1);
+    CHECK(aborted.actions[0].kind == net_dispatch::NetActionKind::TcpConnectionReleased);
+    CHECK(aborted.actions[0].release_reason == tcp_endpoint::TcpReleaseReason::TxAbort);
+}
+
 TEST_CASE("Net dispatch TCP payload send rejects wrong state and oversized payload deterministically") {
     constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
     constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);

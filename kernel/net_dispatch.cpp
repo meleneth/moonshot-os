@@ -30,6 +30,7 @@ void emit_drop(NetDispatchResult& result) {
             .listener_index = static_cast<size_t>(-1),
             .payload = nullptr,
             .payload_length = 0,
+            .release_reason = tcp_endpoint::TcpReleaseReason::FinalTxComplete,
         }
     );
 }
@@ -40,7 +41,8 @@ void emit_tcp_lifecycle_action(
     tcp_fsm::TcpActionKind tcp_kind,
     tcp_fsm::TcpConnectionState from,
     tcp_fsm::TcpConnectionState to,
-    size_t connection_index
+    size_t connection_index,
+    tcp_endpoint::TcpReleaseReason release_reason = tcp_endpoint::TcpReleaseReason::FinalTxComplete
 ) {
     emit_action(
         result,
@@ -55,6 +57,7 @@ void emit_tcp_lifecycle_action(
             .listener_index = static_cast<size_t>(-1),
             .payload = nullptr,
             .payload_length = 0,
+            .release_reason = release_reason,
         }
     );
 }
@@ -95,6 +98,7 @@ void publish_frame(
             .listener_index = static_cast<size_t>(-1),
             .payload = nullptr,
             .payload_length = tcp_payload_length,
+            .release_reason = tcp_endpoint::TcpReleaseReason::FinalTxComplete,
         }
     );
 }
@@ -169,6 +173,7 @@ void translate_tcp_event(
             .listener_index = static_cast<size_t>(-1),
             .payload = event.kind == tcp_fsm::TcpActionKind::PublishReadable ? tcp.payload : nullptr,
             .payload_length = event.kind == tcp_fsm::TcpActionKind::PublishReadable ? tcp.payload_length : 0,
+            .release_reason = tcp_endpoint::TcpReleaseReason::FinalTxComplete,
         }
     );
 }
@@ -195,6 +200,7 @@ void emit_udp_event(
             .listener_index = event.listener_index,
             .payload = nullptr,
             .payload_length = 0,
+            .release_reason = tcp_endpoint::TcpReleaseReason::FinalTxComplete,
         }
     );
 }
@@ -359,6 +365,17 @@ void dispatch_tcp(
             tcp_fsm::TcpConnectionState::Closed,
             tcp_fsm::TcpConnectionState::Listen,
             endpoint_result.connection_index
+        );
+    }
+    if (endpoint_result.released_connection) {
+        emit_tcp_lifecycle_action(
+            result,
+            NetActionKind::TcpConnectionReleased,
+            tcp_fsm::TcpActionKind::CloseConnection,
+            tcp_fsm::TcpConnectionState::Closed,
+            tcp_fsm::TcpConnectionState::Closed,
+            endpoint_result.connection_index,
+            endpoint_result.release_reason
         );
     }
     for (size_t i = 0; i < endpoint_result.outbound_count; ++i) {
@@ -663,15 +680,96 @@ NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_
         return result;
     }
 
-    if (tcp_endpoint::tcp_endpoint_release_connection(stack.tcp_endpoint, connection_index)) {
+    if (tcp_endpoint::tcp_endpoint_release_connection(
+            stack.tcp_endpoint,
+            connection_index,
+            tcp_endpoint::TcpReleaseReason::FinalTxComplete
+        )) {
         emit_tcp_lifecycle_action(
             result,
             NetActionKind::TcpConnectionReleased,
             tcp_fsm::TcpActionKind::CloseConnection,
             tcp_fsm::TcpConnectionState::Closed,
             tcp_fsm::TcpConnectionState::Closed,
-            connection_index
+            connection_index,
+            tcp_endpoint::TcpReleaseReason::FinalTxComplete
         );
+    }
+    return result;
+}
+
+NetDispatchResult net_tcp_abort_connection(
+    NetStack& stack,
+    size_t connection_index,
+    tcp_endpoint::TcpReleaseReason reason
+) {
+    NetDispatchResult result{};
+    if (connection_index >= tcp_endpoint::MAX_TCP_CONNECTIONS) {
+        emit_drop(result);
+        return result;
+    }
+
+    if (tcp_endpoint::tcp_endpoint_release_connection(stack.tcp_endpoint, connection_index, reason)) {
+        emit_tcp_lifecycle_action(
+            result,
+            NetActionKind::TcpConnectionReleased,
+            tcp_fsm::TcpActionKind::CloseConnection,
+            tcp_fsm::TcpConnectionState::Closed,
+            tcp_fsm::TcpConnectionState::Closed,
+            connection_index,
+            reason
+        );
+        return result;
+    }
+
+    emit_drop(result);
+    return result;
+}
+
+NetDispatchResult net_tcp_tick(NetStack& stack) {
+    NetDispatchResult result{};
+    for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[i];
+        if (!slot.in_use) {
+            continue;
+        }
+        if (slot.connection.state == tcp_fsm::TcpConnectionState::Closed) {
+            if (tcp_endpoint::tcp_endpoint_release_connection(
+                    stack.tcp_endpoint,
+                    i,
+                    tcp_endpoint::TcpReleaseReason::ClosedInvariant
+                )) {
+                emit_tcp_lifecycle_action(
+                    result,
+                    NetActionKind::TcpConnectionReleased,
+                    tcp_fsm::TcpActionKind::CloseConnection,
+                    tcp_fsm::TcpConnectionState::Closed,
+                    tcp_fsm::TcpConnectionState::Closed,
+                    i,
+                    tcp_endpoint::TcpReleaseReason::ClosedInvariant
+                );
+            }
+            continue;
+        }
+        ++slot.age_ticks;
+        if (slot.connection.state == tcp_fsm::TcpConnectionState::SynReceived &&
+            slot.age_ticks - slot.last_activity_tick >= 200) {
+            if (tcp_endpoint::tcp_endpoint_release_connection(
+                    stack.tcp_endpoint,
+                    i,
+                    tcp_endpoint::TcpReleaseReason::SynReceivedTimeout
+                )) {
+                emit_tcp_lifecycle_action(
+                    result,
+                    NetActionKind::TcpConnectionReleased,
+                    tcp_fsm::TcpActionKind::CloseConnection,
+                    tcp_fsm::TcpConnectionState::SynReceived,
+                    tcp_fsm::TcpConnectionState::Closed,
+                    i,
+                    tcp_endpoint::TcpReleaseReason::SynReceivedTimeout
+                );
+            }
+        }
     }
     return result;
 }

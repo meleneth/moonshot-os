@@ -5,6 +5,7 @@ namespace tcp_endpoint {
 namespace {
 
 constexpr size_t NO_CONNECTION_INDEX = static_cast<size_t>(-1);
+constexpr uint64_t TCP_SYN_RECEIVED_TIMEOUT_TICKS = 200;
 constexpr uint8_t IPV4_VERSION_IHL = 0x45;
 constexpr uint8_t IPV4_DEFAULT_TTL = 64;
 constexpr uint8_t TCP_HEADER_SIZE = 20;
@@ -81,6 +82,7 @@ bool tuple_matches(
     uint16_t remote_port
 ) {
     return slot.in_use &&
+           slot.connection.state != tcp_fsm::TcpConnectionState::Closed &&
            ipv4_route::addr_eq(slot.local_ip, local_ip) &&
            ipv4_route::addr_eq(slot.remote_ip, remote_ip) &&
            slot.connection.local_port == local_port &&
@@ -104,7 +106,8 @@ size_t find_connection(
 
 size_t find_free_slot(const TcpEndpoint& endpoint) {
     for (size_t i = 0; i < MAX_TCP_CONNECTIONS; ++i) {
-        if (!endpoint.slots[i].in_use) {
+        const TcpConnectionSlot& slot = endpoint.slots[i];
+        if (!slot.in_use || slot.connection.state == tcp_fsm::TcpConnectionState::Closed) {
             return i;
         }
     }
@@ -165,6 +168,15 @@ bool is_event_action(tcp_fsm::TcpActionKind kind) {
            kind == tcp_fsm::TcpActionKind::ObserveTransition;
 }
 
+bool has_action(const tcp_fsm::TcpStepResult& step, tcp_fsm::TcpActionKind kind) {
+    for (size_t i = 0; i < step.action_count; ++i) {
+        if (step.actions[i].kind == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+
 TcpOutboundIntent make_outbound_intent(
     const TcpConnectionSlot& slot,
     tcp_fsm::TcpActionKind kind
@@ -190,12 +202,13 @@ TcpOutboundIntent make_outbound_intent(
 
 void translate_actions(
     TcpEndpointResult& result,
-    const TcpConnectionSlot& slot,
+    TcpConnectionSlot& slot,
     const tcp_fsm::TcpStepResult& step,
     size_t connection_index
 ) {
     for (size_t i = 0; i < step.action_count; ++i) {
         const tcp_fsm::TcpAction& action = step.actions[i];
+        slot.last_event = action.kind;
         if (is_outbound_action(action.kind)) {
             emit_outbound(result, make_outbound_intent(slot, action.kind));
         }
@@ -214,6 +227,8 @@ TcpEndpointResult drop_result(ReceiveResultKind kind) {
         .event_count = 0,
         .connection_index = NO_CONNECTION_INDEX,
         .allocated_connection = false,
+        .released_connection = false,
+        .release_reason = TcpReleaseReason::FinalTxComplete,
     };
 }
 
@@ -240,8 +255,20 @@ TcpEndpointResult tcp_endpoint_receive(
     if (existing != NO_CONNECTION_INDEX) {
         TcpEndpointResult result = drop_result(ReceiveResultKind::Delivered);
         result.connection_index = existing;
+        endpoint.slots[existing].last_activity_tick = endpoint.slots[existing].age_ticks;
         const tcp_fsm::TcpStepResult step = tcp_fsm::tcp_step(endpoint.slots[existing].connection, tcp);
         translate_actions(result, endpoint.slots[existing], step, existing);
+        if (has_action(step, tcp_fsm::TcpActionKind::Reset)) {
+            if (tcp_endpoint_release_connection(endpoint, existing, TcpReleaseReason::ResetReceived)) {
+                result.released_connection = true;
+                result.release_reason = TcpReleaseReason::ResetReceived;
+            }
+        } else if (endpoint.slots[existing].connection.state == tcp_fsm::TcpConnectionState::Closed) {
+            if (tcp_endpoint_release_connection(endpoint, existing, TcpReleaseReason::ClosedInvariant)) {
+                result.released_connection = true;
+                result.release_reason = TcpReleaseReason::ClosedInvariant;
+            }
+        }
         return result;
     }
 
@@ -256,6 +283,10 @@ TcpEndpointResult tcp_endpoint_receive(
 
     endpoint.slots[slot_index] = TcpConnectionSlot{
         .in_use = true,
+        .close_after_tx_pending = false,
+        .age_ticks = 0,
+        .last_activity_tick = 0,
+        .last_event = tcp_fsm::TcpActionKind::Drop,
         .local_ip = packet.dst,
         .remote_ip = packet.src,
         .connection = tcp_fsm::TcpConnection{
@@ -277,11 +308,50 @@ TcpEndpointResult tcp_endpoint_receive(
 }
 
 bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index) {
+    return tcp_endpoint_release_connection(endpoint, connection_index, TcpReleaseReason::FinalTxComplete);
+}
+
+bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index, TcpReleaseReason) {
     if (connection_index >= MAX_TCP_CONNECTIONS || !endpoint.slots[connection_index].in_use) {
         return false;
     }
     endpoint.slots[connection_index] = TcpConnectionSlot{};
     return true;
+}
+
+size_t tcp_endpoint_active_connection_count(const TcpEndpoint& endpoint) {
+    size_t count = 0;
+    for (size_t i = 0; i < MAX_TCP_CONNECTIONS; ++i) {
+        const TcpConnectionSlot& slot = endpoint.slots[i];
+        if (slot.in_use && slot.connection.state != tcp_fsm::TcpConnectionState::Closed) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+size_t tcp_endpoint_tick(TcpEndpoint& endpoint) {
+    size_t released = 0;
+    for (size_t i = 0; i < MAX_TCP_CONNECTIONS; ++i) {
+        TcpConnectionSlot& slot = endpoint.slots[i];
+        if (!slot.in_use) {
+            continue;
+        }
+        if (slot.connection.state == tcp_fsm::TcpConnectionState::Closed) {
+            if (tcp_endpoint_release_connection(endpoint, i, TcpReleaseReason::ClosedInvariant)) {
+                ++released;
+            }
+            continue;
+        }
+        ++slot.age_ticks;
+        if (slot.connection.state == tcp_fsm::TcpConnectionState::SynReceived &&
+            slot.age_ticks - slot.last_activity_tick >= TCP_SYN_RECEIVED_TIMEOUT_TICKS) {
+            if (tcp_endpoint_release_connection(endpoint, i, TcpReleaseReason::SynReceivedTimeout)) {
+                ++released;
+            }
+        }
+    }
+    return released;
 }
 
 PacketBuildOutput build_ipv4_tcp_packet(
