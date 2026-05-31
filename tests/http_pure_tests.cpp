@@ -2,6 +2,7 @@
 
 #include "arp.hpp"
 #include "delay_service.hpp"
+#include "dhcp.hpp"
 #include "ethernet.hpp"
 #include "http_ingress.hpp"
 #include "http_lifecycle.hpp"
@@ -97,6 +98,81 @@ udp::UdpDatagramView udp_datagram(uint16_t src_port, uint16_t dst_port) {
         .payload = nullptr,
         .payload_length = 0,
     };
+}
+
+dhcp::DhcpClientMac dhcp_mac(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e, uint8_t f) {
+    return dhcp::DhcpClientMac{{a, b, c, d, e, f}};
+}
+
+void write_be16(uint8_t* bytes, uint16_t value) {
+    bytes[0] = static_cast<uint8_t>(value >> 8);
+    bytes[1] = static_cast<uint8_t>(value);
+}
+
+void write_be32(uint8_t* bytes, uint32_t value) {
+    bytes[0] = static_cast<uint8_t>(value >> 24);
+    bytes[1] = static_cast<uint8_t>(value >> 16);
+    bytes[2] = static_cast<uint8_t>(value >> 8);
+    bytes[3] = static_cast<uint8_t>(value);
+}
+
+std::array<uint8_t, 280> dhcp_reply_packet(
+    dhcp::DhcpClientMac client_mac,
+    uint32_t xid,
+    dhcp::DhcpMessageType type,
+    ipv4_route::Ipv4Address yiaddr
+) {
+    std::array<uint8_t, 280> packet{};
+    packet[0] = dhcp::DHCP_OP_BOOTREPLY;
+    packet[1] = dhcp::DHCP_HTYPE_ETHERNET;
+    packet[2] = dhcp::DHCP_HLEN_ETHERNET;
+    write_be32(packet.data() + 4, xid);
+    write_be16(packet.data() + 10, 0x8000);
+    write_be32(packet.data() + 16, yiaddr.value);
+    for (size_t i = 0; i < dhcp::DHCP_HLEN_ETHERNET; ++i) {
+        packet[28 + i] = client_mac.bytes[i];
+    }
+    write_be32(packet.data() + dhcp::DHCP_FIXED_HEADER_SIZE, dhcp::DHCP_MAGIC_COOKIE);
+    size_t offset = dhcp::DHCP_MIN_PACKET_SIZE;
+    packet[offset++] = static_cast<uint8_t>(dhcp::DhcpOption::MessageType);
+    packet[offset++] = 1;
+    packet[offset++] = static_cast<uint8_t>(type);
+    packet[offset++] = static_cast<uint8_t>(dhcp::DhcpOption::ServerIdentifier);
+    packet[offset++] = 4;
+    packet[offset++] = 10;
+    packet[offset++] = 0;
+    packet[offset++] = 2;
+    packet[offset++] = 2;
+    packet[offset++] = static_cast<uint8_t>(dhcp::DhcpOption::SubnetMask);
+    packet[offset++] = 4;
+    packet[offset++] = 255;
+    packet[offset++] = 255;
+    packet[offset++] = 255;
+    packet[offset++] = 0;
+    packet[offset++] = static_cast<uint8_t>(dhcp::DhcpOption::Router);
+    packet[offset++] = 4;
+    packet[offset++] = 10;
+    packet[offset++] = 0;
+    packet[offset++] = 2;
+    packet[offset++] = 1;
+    packet[offset++] = static_cast<uint8_t>(dhcp::DhcpOption::DnsServer);
+    packet[offset++] = 8;
+    packet[offset++] = 1;
+    packet[offset++] = 1;
+    packet[offset++] = 1;
+    packet[offset++] = 1;
+    packet[offset++] = 8;
+    packet[offset++] = 8;
+    packet[offset++] = 8;
+    packet[offset++] = 8;
+    packet[offset++] = static_cast<uint8_t>(dhcp::DhcpOption::LeaseTime);
+    packet[offset++] = 4;
+    packet[offset++] = 0;
+    packet[offset++] = 0;
+    packet[offset++] = 0x0e;
+    packet[offset++] = 0x10;
+    packet[offset++] = static_cast<uint8_t>(dhcp::DhcpOption::End);
+    return packet;
 }
 
 } // namespace
@@ -819,6 +895,318 @@ TEST_CASE("TCP segment builder rejects malformed shapes without writing past cap
     request.payload = payload;
     CHECK(tcp_segment::build_segment(request, bytes, sizeof(bytes)).result == tcp_segment::BuildResult::BufferTooSmall);
     CHECK(tcp_segment::build_segment(request, nullptr, sizeof(bytes)).result == tcp_segment::BuildResult::NullOutput);
+}
+
+TEST_CASE("DHCP Discover builder emits BOOTP header and requested options") {
+    std::array<uint8_t, 300> bytes{};
+    constexpr uint32_t xid = 0x01020304;
+    const dhcp::DhcpClientMac mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1);
+
+    const dhcp::DhcpBuildResult built = dhcp::build_discover_payload(mac, xid, bytes.data(), bytes.size());
+
+    REQUIRE(built.status == dhcp::DhcpBuildStatus::Ok);
+    CHECK(bytes[0] == dhcp::DHCP_OP_BOOTREQUEST);
+    CHECK(bytes[1] == dhcp::DHCP_HTYPE_ETHERNET);
+    CHECK(bytes[2] == dhcp::DHCP_HLEN_ETHERNET);
+    CHECK(bytes[4] == 0x01);
+    CHECK(bytes[7] == 0x04);
+    CHECK(bytes[10] == 0x80);
+    CHECK(bytes[11] == 0x00);
+    CHECK(bytes[12] == 0);
+    CHECK(bytes[28] == mac.bytes[0]);
+    CHECK(bytes[33] == mac.bytes[5]);
+    CHECK(bytes[236] == 0x63);
+    CHECK(bytes[237] == 0x82);
+    CHECK(bytes[238] == 0x53);
+    CHECK(bytes[239] == 0x63);
+    CHECK(bytes[240] == static_cast<uint8_t>(dhcp::DhcpOption::MessageType));
+    CHECK(bytes[242] == static_cast<uint8_t>(dhcp::DhcpMessageType::Discover));
+    CHECK(bytes[243] == static_cast<uint8_t>(dhcp::DhcpOption::ParameterRequestList));
+    REQUIRE(bytes[244] == 4);
+    CHECK(bytes[245] == static_cast<uint8_t>(dhcp::DhcpOption::SubnetMask));
+    CHECK(bytes[246] == static_cast<uint8_t>(dhcp::DhcpOption::Router));
+    CHECK(bytes[247] == static_cast<uint8_t>(dhcp::DhcpOption::DnsServer));
+    CHECK(bytes[248] == static_cast<uint8_t>(dhcp::DhcpOption::LeaseTime));
+    CHECK(bytes[249] == static_cast<uint8_t>(dhcp::DhcpOption::End));
+}
+
+TEST_CASE("DHCP parser accepts Offer packet and extracts basic options") {
+    const dhcp::DhcpClientMac mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const auto bytes = dhcp_reply_packet(
+        mac,
+        0xaabbccdd,
+        dhcp::DhcpMessageType::Offer,
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+    dhcp::DhcpParsedPacket packet{};
+
+    REQUIRE(dhcp::parse_packet(bytes.data(), bytes.size(), &packet) == dhcp::DhcpParseStatus::Ok);
+
+    CHECK(packet.op == dhcp::DHCP_OP_BOOTREPLY);
+    CHECK(packet.xid == 0xaabbccdd);
+    CHECK(packet.flags == 0x8000);
+    CHECK(ipv4_route::addr_eq(packet.yiaddr, ipv4_route::ipv4_addr(10, 0, 2, 15)));
+    CHECK(dhcp::mac_eq(dhcp::packet_client_mac(packet), mac));
+    REQUIRE(packet.has_message_type);
+    CHECK(packet.message_type == dhcp::DhcpMessageType::Offer);
+    REQUIRE(packet.has_server_identifier);
+    CHECK(ipv4_route::addr_eq(packet.server_identifier, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+    REQUIRE(packet.has_subnet_mask);
+    CHECK(ipv4_route::addr_eq(packet.subnet_mask, ipv4_route::ipv4_addr(255, 255, 255, 0)));
+    REQUIRE(packet.has_router);
+    CHECK(ipv4_route::addr_eq(packet.router, ipv4_route::ipv4_addr(10, 0, 2, 1)));
+    REQUIRE(packet.has_dns_server);
+    CHECK(ipv4_route::addr_eq(packet.dns_server, ipv4_route::ipv4_addr(1, 1, 1, 1)));
+    REQUIRE(packet.has_lease_time);
+    CHECK(packet.lease_time == 3600);
+}
+
+TEST_CASE("DHCP parser rejects short header, bad cookie, and option overrun") {
+    std::array<uint8_t, dhcp::DHCP_MIN_PACKET_SIZE> bytes{};
+    write_be32(bytes.data() + dhcp::DHCP_FIXED_HEADER_SIZE, dhcp::DHCP_MAGIC_COOKIE);
+    dhcp::DhcpParsedPacket packet{};
+
+    CHECK(dhcp::parse_packet(bytes.data(), dhcp::DHCP_FIXED_HEADER_SIZE - 1, &packet) == dhcp::DhcpParseStatus::TooShort);
+
+    bytes[dhcp::DHCP_FIXED_HEADER_SIZE] = 0;
+    CHECK(dhcp::parse_packet(bytes.data(), bytes.size(), &packet) == dhcp::DhcpParseStatus::BadMagicCookie);
+
+    write_be32(bytes.data() + dhcp::DHCP_FIXED_HEADER_SIZE, dhcp::DHCP_MAGIC_COOKIE);
+    std::array<uint8_t, dhcp::DHCP_MIN_PACKET_SIZE + 3> overrun = {};
+    for (size_t i = 0; i < dhcp::DHCP_MIN_PACKET_SIZE; ++i) {
+        overrun[i] = bytes[i];
+    }
+    overrun[dhcp::DHCP_MIN_PACKET_SIZE] = static_cast<uint8_t>(dhcp::DhcpOption::Router);
+    overrun[dhcp::DHCP_MIN_PACKET_SIZE + 1] = 4;
+    overrun[dhcp::DHCP_MIN_PACKET_SIZE + 2] = 10;
+    CHECK(dhcp::parse_packet(overrun.data(), overrun.size(), &packet) == dhcp::DhcpParseStatus::OptionOverrun);
+}
+
+TEST_CASE("DHCP Request builder includes requested IP, server ID, and requested options") {
+    std::array<uint8_t, 300> bytes{};
+    const dhcp::DhcpClientMac mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1);
+
+    const dhcp::DhcpBuildResult built = dhcp::build_request_payload(
+        mac,
+        0x01020304,
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        bytes.data(),
+        bytes.size()
+    );
+
+    REQUIRE(built.status == dhcp::DhcpBuildStatus::Ok);
+    CHECK(bytes[240] == static_cast<uint8_t>(dhcp::DhcpOption::MessageType));
+    CHECK(bytes[242] == static_cast<uint8_t>(dhcp::DhcpMessageType::Request));
+    CHECK(bytes[243] == static_cast<uint8_t>(dhcp::DhcpOption::RequestedIpAddress));
+    CHECK(bytes[245] == 10);
+    CHECK(bytes[248] == 15);
+    CHECK(bytes[249] == static_cast<uint8_t>(dhcp::DhcpOption::ServerIdentifier));
+    CHECK(bytes[251] == 10);
+    CHECK(bytes[254] == 2);
+    CHECK(bytes[255] == static_cast<uint8_t>(dhcp::DhcpOption::ParameterRequestList));
+    REQUIRE(bytes[256] == 4);
+    CHECK(bytes[261] == static_cast<uint8_t>(dhcp::DhcpOption::End));
+}
+
+TEST_CASE("DHCP client start transitions Init to Selecting and emits Discover") {
+    std::array<uint8_t, 300> bytes{};
+    dhcp::DhcpClient client{
+        .state = dhcp::DhcpClientState::Init,
+        .xid = 0x01020304,
+        .client_mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        .offered_ip = {},
+        .server_identifier = {},
+        .lease = {},
+    };
+
+    const dhcp::DhcpStepResult result = dhcp::dhcp_client_start(client, bytes.data(), bytes.size());
+
+    CHECK(client.state == dhcp::DhcpClientState::Selecting);
+    REQUIRE(result.action_count == 2);
+    CHECK(result.actions[0].kind == dhcp::DhcpAction::SendDiscover);
+    CHECK(result.actions[1].kind == dhcp::DhcpAction::ObserveTransition);
+    CHECK(result.actions[1].from == dhcp::DhcpClientState::Init);
+    CHECK(result.actions[1].to == dhcp::DhcpClientState::Selecting);
+    CHECK(result.outbound.present);
+    CHECK(result.outbound.size == result.build.size);
+}
+
+TEST_CASE("DHCP Selecting matching Offer transitions to Requesting and emits Request") {
+    std::array<uint8_t, 300> output{};
+    dhcp::DhcpClient client{
+        .state = dhcp::DhcpClientState::Selecting,
+        .xid = 0xaabbccdd,
+        .client_mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        .offered_ip = {},
+        .server_identifier = {},
+        .lease = {},
+    };
+    const auto offer_bytes = dhcp_reply_packet(
+        client.client_mac,
+        client.xid,
+        dhcp::DhcpMessageType::Offer,
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+    dhcp::DhcpParsedPacket offer{};
+    REQUIRE(dhcp::parse_packet(offer_bytes.data(), offer_bytes.size(), &offer) == dhcp::DhcpParseStatus::Ok);
+
+    const dhcp::DhcpStepResult result = dhcp::dhcp_client_receive(client, offer, output.data(), output.size());
+
+    CHECK(client.state == dhcp::DhcpClientState::Requesting);
+    CHECK(ipv4_route::addr_eq(client.offered_ip, ipv4_route::ipv4_addr(10, 0, 2, 15)));
+    CHECK(ipv4_route::addr_eq(client.server_identifier, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+    REQUIRE(result.action_count == 2);
+    CHECK(result.actions[0].kind == dhcp::DhcpAction::SendRequest);
+    CHECK(result.actions[1].kind == dhcp::DhcpAction::ObserveTransition);
+    CHECK(result.outbound.present);
+}
+
+TEST_CASE("DHCP Selecting drops wrong xid and wrong client MAC") {
+    std::array<uint8_t, 300> output{};
+    dhcp::DhcpClient client{
+        .state = dhcp::DhcpClientState::Selecting,
+        .xid = 0xaabbccdd,
+        .client_mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        .offered_ip = {},
+        .server_identifier = {},
+        .lease = {},
+    };
+    const auto wrong_xid_bytes = dhcp_reply_packet(
+        client.client_mac,
+        0x01020304,
+        dhcp::DhcpMessageType::Offer,
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+    dhcp::DhcpParsedPacket wrong_xid{};
+    REQUIRE(dhcp::parse_packet(wrong_xid_bytes.data(), wrong_xid_bytes.size(), &wrong_xid) == dhcp::DhcpParseStatus::Ok);
+
+    dhcp::DhcpStepResult result = dhcp::dhcp_client_receive(client, wrong_xid, output.data(), output.size());
+    CHECK(client.state == dhcp::DhcpClientState::Selecting);
+    REQUIRE(result.action_count == 1);
+    CHECK(result.actions[0].kind == dhcp::DhcpAction::Drop);
+
+    const auto wrong_mac_bytes = dhcp_reply_packet(
+        dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 2),
+        client.xid,
+        dhcp::DhcpMessageType::Offer,
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+    dhcp::DhcpParsedPacket wrong_mac{};
+    REQUIRE(dhcp::parse_packet(wrong_mac_bytes.data(), wrong_mac_bytes.size(), &wrong_mac) == dhcp::DhcpParseStatus::Ok);
+
+    result = dhcp::dhcp_client_receive(client, wrong_mac, output.data(), output.size());
+    CHECK(client.state == dhcp::DhcpClientState::Selecting);
+    REQUIRE(result.action_count == 1);
+    CHECK(result.actions[0].kind == dhcp::DhcpAction::Drop);
+}
+
+TEST_CASE("DHCP Requesting matching Ack transitions to Bound and populates lease") {
+    std::array<uint8_t, 300> output{};
+    dhcp::DhcpClient client{
+        .state = dhcp::DhcpClientState::Requesting,
+        .xid = 0xaabbccdd,
+        .client_mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        .offered_ip = ipv4_route::ipv4_addr(10, 0, 2, 15),
+        .server_identifier = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .lease = {},
+    };
+    const auto ack_bytes = dhcp_reply_packet(
+        client.client_mac,
+        client.xid,
+        dhcp::DhcpMessageType::Ack,
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+    dhcp::DhcpParsedPacket ack{};
+    REQUIRE(dhcp::parse_packet(ack_bytes.data(), ack_bytes.size(), &ack) == dhcp::DhcpParseStatus::Ok);
+
+    const dhcp::DhcpStepResult result = dhcp::dhcp_client_receive(client, ack, output.data(), output.size());
+
+    CHECK(client.state == dhcp::DhcpClientState::Bound);
+    CHECK(ipv4_route::addr_eq(client.lease.ip, ipv4_route::ipv4_addr(10, 0, 2, 15)));
+    CHECK(ipv4_route::addr_eq(client.lease.subnet_mask, ipv4_route::ipv4_addr(255, 255, 255, 0)));
+    CHECK(ipv4_route::addr_eq(client.lease.router, ipv4_route::ipv4_addr(10, 0, 2, 1)));
+    CHECK(ipv4_route::addr_eq(client.lease.dns_server, ipv4_route::ipv4_addr(1, 1, 1, 1)));
+    CHECK(client.lease.lease_time == 3600);
+    CHECK(ipv4_route::addr_eq(client.lease.server_identifier, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+    REQUIRE(result.action_count == 2);
+    CHECK(result.actions[0].kind == dhcp::DhcpAction::LeaseBound);
+    CHECK(result.actions[1].kind == dhcp::DhcpAction::ObserveTransition);
+}
+
+TEST_CASE("DHCP Bound drops unsolicited packets") {
+    std::array<uint8_t, 300> output{};
+    dhcp::DhcpClient client{
+        .state = dhcp::DhcpClientState::Bound,
+        .xid = 0xaabbccdd,
+        .client_mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        .offered_ip = {},
+        .server_identifier = {},
+        .lease = {},
+    };
+    const auto offer_bytes = dhcp_reply_packet(
+        client.client_mac,
+        client.xid,
+        dhcp::DhcpMessageType::Offer,
+        ipv4_route::ipv4_addr(10, 0, 2, 16)
+    );
+    dhcp::DhcpParsedPacket offer{};
+    REQUIRE(dhcp::parse_packet(offer_bytes.data(), offer_bytes.size(), &offer) == dhcp::DhcpParseStatus::Ok);
+
+    const dhcp::DhcpStepResult result = dhcp::dhcp_client_receive(client, offer, output.data(), output.size());
+
+    CHECK(client.state == dhcp::DhcpClientState::Bound);
+    REQUIRE(result.action_count == 1);
+    CHECK(result.actions[0].kind == dhcp::DhcpAction::Drop);
+}
+
+TEST_CASE("DHCP NAK in Requesting deterministically returns to Init") {
+    std::array<uint8_t, 300> output{};
+    dhcp::DhcpClient client{
+        .state = dhcp::DhcpClientState::Requesting,
+        .xid = 0xaabbccdd,
+        .client_mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        .offered_ip = ipv4_route::ipv4_addr(10, 0, 2, 15),
+        .server_identifier = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .lease = {},
+    };
+    const auto nak_bytes = dhcp_reply_packet(
+        client.client_mac,
+        client.xid,
+        dhcp::DhcpMessageType::Nak,
+        ipv4_route::Ipv4Address{}
+    );
+    dhcp::DhcpParsedPacket nak{};
+    REQUIRE(dhcp::parse_packet(nak_bytes.data(), nak_bytes.size(), &nak) == dhcp::DhcpParseStatus::Ok);
+
+    const dhcp::DhcpStepResult result = dhcp::dhcp_client_receive(client, nak, output.data(), output.size());
+
+    CHECK(client.state == dhcp::DhcpClientState::Init);
+    REQUIRE(result.action_count == 2);
+    CHECK(result.actions[0].kind == dhcp::DhcpAction::ObserveTransition);
+    CHECK(result.actions[0].from == dhcp::DhcpClientState::Requesting);
+    CHECK(result.actions[0].to == dhcp::DhcpClientState::Init);
+    CHECK(result.actions[1].kind == dhcp::DhcpAction::Drop);
+}
+
+TEST_CASE("DHCP builders report buffer-too-small") {
+    uint8_t bytes[16]{};
+    const dhcp::DhcpClientMac mac = dhcp_mac(0x02, 0x4d, 0x53, 0, 0, 1);
+
+    const dhcp::DhcpBuildResult discover = dhcp::build_discover_payload(mac, 0x01020304, bytes, sizeof(bytes));
+    CHECK(discover.status == dhcp::DhcpBuildStatus::BufferTooSmall);
+    CHECK(discover.size > sizeof(bytes));
+
+    const dhcp::DhcpBuildResult request = dhcp::build_request_payload(
+        mac,
+        0x01020304,
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        bytes,
+        sizeof(bytes)
+    );
+    CHECK(request.status == dhcp::DhcpBuildStatus::BufferTooSmall);
+    CHECK(request.size > discover.size);
 }
 
 TEST_CASE("UDP parser accepts valid datagram") {
