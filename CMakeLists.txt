@@ -20,6 +20,7 @@ add_executable(moonshot_http_pure_tests
     kernel/http_ingress.cpp
     kernel/http_lifecycle.cpp
     kernel/metrics.cpp
+    kernel/tcp_fsm.cpp
 )
 
 target_compile_features(moonshot_http_pure_tests PRIVATE cxx_std_20)

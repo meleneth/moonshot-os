@@ -6,6 +6,7 @@
 #include "http_parse.hpp"
 #include "metrics.hpp"
 #include "ring_buffer.hpp"
+#include "tcp_fsm.hpp"
 
 #include <array>
 #include <cstdint>
@@ -18,6 +19,30 @@ bool slice_matches(http_parse::Slice slice, const char* text) {
 
 moonshot::ByteSpan span(const char* text, size_t size) {
     return moonshot::ByteSpan::from(reinterpret_cast<const uint8_t*>(text), size);
+}
+
+tcp_fsm::TcpSegmentView tcp_segment(tcp_fsm::TcpSeq seq, tcp_fsm::TcpSeq ack, tcp_fsm::TcpFlags flags) {
+    return tcp_fsm::TcpSegmentView{
+        .src_port = 49152,
+        .dst_port = 80,
+        .seq = seq,
+        .ack = ack,
+        .flags = flags,
+        .window = 4096,
+        .payload = nullptr,
+        .payload_length = 0,
+    };
+}
+
+tcp_fsm::TcpConnection tcp_connection(tcp_fsm::TcpConnectionState state) {
+    return tcp_fsm::TcpConnection{
+        .state = state,
+        .local_port = 80,
+        .remote_port = 0,
+        .local_seq = tcp_fsm::TcpSeq{.value = 0},
+        .remote_seq_next = tcp_fsm::TcpSeq{.value = 0},
+        .trace_id = 7,
+    };
 }
 
 } // namespace
@@ -239,4 +264,117 @@ TEST_CASE("Metrics frame payload is little-endian and explicit") {
     constexpr size_t fourth_entry = 8 + 3 * 12;
     CHECK(payload[fourth_entry] == static_cast<uint8_t>(metrics::Counter::HttpIngressAcceptedTotal));
     CHECK(payload[fourth_entry + 4] == 1);
+}
+
+TEST_CASE("TCP SYN in Listen sends SYN-ACK and enters SynReceived") {
+    tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Listen);
+    tcp_fsm::TcpSegmentView syn = tcp_segment(
+        tcp_fsm::TcpSeq{.value = 100},
+        tcp_fsm::TcpSeq{.value = 0},
+        tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false}
+    );
+
+    const tcp_fsm::TcpStepResult result = tcp_fsm::tcp_step(conn, syn);
+
+    CHECK(conn.state == tcp_fsm::TcpConnectionState::SynReceived);
+    CHECK(conn.remote_port == syn.src_port);
+    CHECK(tcp_fsm::seq_eq(conn.remote_seq_next, tcp_fsm::TcpSeq{.value = 101}));
+    REQUIRE(result.action_count == 2);
+    CHECK(result.actions[0].kind == tcp_fsm::TcpActionKind::SendSynAck);
+    CHECK(result.actions[1].kind == tcp_fsm::TcpActionKind::ObserveTransition);
+    CHECK(result.actions[1].from == tcp_fsm::TcpConnectionState::Listen);
+    CHECK(result.actions[1].to == tcp_fsm::TcpConnectionState::SynReceived);
+}
+
+TEST_CASE("TCP ACK in SynReceived enters Established and publishes accepted") {
+    tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::SynReceived);
+    conn.local_seq = tcp_fsm::TcpSeq{.value = 4097};
+    conn.remote_seq_next = tcp_fsm::TcpSeq{.value = 101};
+    tcp_fsm::TcpSegmentView ack = tcp_segment(
+        tcp_fsm::TcpSeq{.value = 101},
+        tcp_fsm::TcpSeq{.value = 4097},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
+    );
+
+    const tcp_fsm::TcpStepResult result = tcp_fsm::tcp_step(conn, ack);
+
+    CHECK(conn.state == tcp_fsm::TcpConnectionState::Established);
+    REQUIRE(result.action_count == 2);
+    CHECK(result.actions[0].kind == tcp_fsm::TcpActionKind::PublishAccepted);
+    CHECK(result.actions[1].kind == tcp_fsm::TcpActionKind::ObserveTransition);
+}
+
+TEST_CASE("TCP in-order payload in Established publishes readable and sends ACK") {
+    const uint8_t payload[] = {'o', 'k'};
+    tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Established);
+    conn.remote_seq_next = tcp_fsm::TcpSeq{.value = 101};
+    tcp_fsm::TcpSegmentView data = tcp_segment(
+        tcp_fsm::TcpSeq{.value = 101},
+        tcp_fsm::TcpSeq{.value = 4097},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = true, .ack = true, .urg = false}
+    );
+    data.payload = payload;
+    data.payload_length = sizeof(payload);
+
+    const tcp_fsm::TcpStepResult result = tcp_fsm::tcp_step(conn, data);
+
+    CHECK(conn.state == tcp_fsm::TcpConnectionState::Established);
+    CHECK(tcp_fsm::seq_eq(conn.remote_seq_next, tcp_fsm::TcpSeq{.value = 103}));
+    REQUIRE(result.action_count == 2);
+    CHECK(result.actions[0].kind == tcp_fsm::TcpActionKind::PublishReadable);
+    CHECK(result.actions[1].kind == tcp_fsm::TcpActionKind::SendAck);
+}
+
+TEST_CASE("TCP out-of-order payload is dropped") {
+    const uint8_t payload[] = {'x'};
+    tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Established);
+    conn.remote_seq_next = tcp_fsm::TcpSeq{.value = 101};
+    tcp_fsm::TcpSegmentView data = tcp_segment(
+        tcp_fsm::TcpSeq{.value = 102},
+        tcp_fsm::TcpSeq{.value = 4097},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = true, .ack = true, .urg = false}
+    );
+    data.payload = payload;
+    data.payload_length = sizeof(payload);
+
+    const tcp_fsm::TcpStepResult result = tcp_fsm::tcp_step(conn, data);
+
+    CHECK(conn.state == tcp_fsm::TcpConnectionState::Established);
+    CHECK(tcp_fsm::seq_eq(conn.remote_seq_next, tcp_fsm::TcpSeq{.value = 101}));
+    REQUIRE(result.action_count == 1);
+    CHECK(result.actions[0].kind == tcp_fsm::TcpActionKind::Drop);
+}
+
+TEST_CASE("TCP FIN in Established enters CloseWait and publishes closed-by-peer") {
+    tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Established);
+    conn.remote_seq_next = tcp_fsm::TcpSeq{.value = 101};
+    tcp_fsm::TcpSegmentView fin = tcp_segment(
+        tcp_fsm::TcpSeq{.value = 101},
+        tcp_fsm::TcpSeq{.value = 4097},
+        tcp_fsm::TcpFlags{.fin = true, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
+    );
+
+    const tcp_fsm::TcpStepResult result = tcp_fsm::tcp_step(conn, fin);
+
+    CHECK(conn.state == tcp_fsm::TcpConnectionState::CloseWait);
+    CHECK(tcp_fsm::seq_eq(conn.remote_seq_next, tcp_fsm::TcpSeq{.value = 102}));
+    REQUIRE(result.action_count == 3);
+    CHECK(result.actions[0].kind == tcp_fsm::TcpActionKind::SendAck);
+    CHECK(result.actions[1].kind == tcp_fsm::TcpActionKind::PublishClosedByPeer);
+    CHECK(result.actions[2].kind == tcp_fsm::TcpActionKind::ObserveTransition);
+}
+
+TEST_CASE("TCP non-SYN in Listen is dropped") {
+    tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Listen);
+    tcp_fsm::TcpSegmentView ack = tcp_segment(
+        tcp_fsm::TcpSeq{.value = 100},
+        tcp_fsm::TcpSeq{.value = 0},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
+    );
+
+    const tcp_fsm::TcpStepResult result = tcp_fsm::tcp_step(conn, ack);
+
+    CHECK(conn.state == tcp_fsm::TcpConnectionState::Listen);
+    REQUIRE(result.action_count == 1);
+    CHECK(result.actions[0].kind == tcp_fsm::TcpActionKind::Drop);
 }
