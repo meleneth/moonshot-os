@@ -7,6 +7,7 @@
 #include "mm/physical_allocator.hpp"
 #include "pci.hpp"
 #include "serial.hpp"
+#include "tcp_endpoint.hpp"
 #include "tcp_segment.hpp"
 
 #include <stddef.h>
@@ -52,6 +53,7 @@ constexpr uint16_t MOONSHOT_METRICS_ETHERTYPE = 0x88b7;
 constexpr uint16_t MOONSHOT_METRICS_REQUEST_ETHERTYPE = 0x88b8;
 constexpr uint64_t PAGE_SIZE = 4096;
 constexpr ipv4_route::Ipv4Address MOONSHOT_IPV4_ADDRESS = ipv4_route::ipv4_addr(10, 0, 2, 15);
+constexpr uint16_t MOONSHOT_TCP_LISTEN_PORT = 80;
 
 struct [[gnu::packed]] VirtqDesc {
     uint64_t addr;
@@ -117,6 +119,11 @@ struct DriverState {
 };
 
 DriverState net;
+tcp_endpoint::TcpEndpoint tcp_endpoint_state{
+    .local_ip = MOONSHOT_IPV4_ADDRESS,
+    .listen_port = MOONSHOT_TCP_LISTEN_PORT,
+    .slots = {},
+};
 
 uint64_t align_up(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -272,6 +279,53 @@ void log_ipv4_addr(ipv4_route::Ipv4Address addr) {
     serial::write_hex(addr.value & 0xff);
 }
 
+void log_tcp_flags(tcp_fsm::TcpFlags flags) {
+    if (flags.syn) serial::write(" SYN");
+    if (flags.ack) serial::write(" ACK");
+    if (flags.rst) serial::write(" RST");
+    if (flags.fin) serial::write(" FIN");
+    if (flags.psh) serial::write(" PSH");
+}
+
+void log_tcp_endpoint_result(const tcp_endpoint::TcpEndpointResult& result) {
+    serial::write("tcp endpoint result ");
+    serial::write_hex(static_cast<uint64_t>(result.kind));
+    serial::write(" conn ");
+    serial::write_hex(result.connection_index);
+    serial::write("\n");
+
+    for (size_t i = 0; i < result.outbound_count; ++i) {
+        const tcp_endpoint::TcpOutboundIntent& intent = result.outbound[i];
+        serial::write("tcp outbound intent ");
+        log_ipv4_addr(intent.local_ip);
+        serial::write(":");
+        serial::write_hex(intent.local_port);
+        serial::write(" -> ");
+        log_ipv4_addr(intent.remote_ip);
+        serial::write(":");
+        serial::write_hex(intent.remote_port);
+        serial::write(" seq ");
+        serial::write_hex(intent.seq.value);
+        serial::write(" ack ");
+        serial::write_hex(intent.ack.value);
+        log_tcp_flags(intent.flags);
+        serial::write("\n");
+    }
+
+    for (size_t i = 0; i < result.event_count; ++i) {
+        const tcp_endpoint::TcpEventIntent& event = result.events[i];
+        serial::write("tcp event intent ");
+        serial::write_hex(static_cast<uint64_t>(event.kind));
+        serial::write(" from ");
+        serial::write_hex(static_cast<uint64_t>(event.from));
+        serial::write(" to ");
+        serial::write_hex(static_cast<uint64_t>(event.to));
+        serial::write(" conn ");
+        serial::write_hex(event.connection_index);
+        serial::write("\n");
+    }
+}
+
 void dispatch_ipv4_packet(const uint8_t* packet, uint64_t size) {
     const ipv4_route::RouteConfig config{
         .local_address = MOONSHOT_IPV4_ADDRESS,
@@ -308,6 +362,10 @@ void dispatch_ipv4_packet(const uint8_t* packet, uint64_t size) {
     serial::write(" payload ");
     serial::write_hex(tcp.view.payload_length);
     serial::write("\n");
+
+    const tcp_endpoint::TcpEndpointResult endpoint_result =
+        tcp_endpoint::tcp_endpoint_receive(tcp_endpoint_state, route.packet, tcp.view);
+    log_tcp_endpoint_result(endpoint_result);
 }
 
 void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {

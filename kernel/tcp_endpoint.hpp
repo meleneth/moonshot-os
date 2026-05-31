@@ -1,0 +1,72 @@
+#pragma once
+
+#include "ipv4_route.hpp"
+#include "tcp_fsm.hpp"
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace tcp_endpoint {
+
+constexpr size_t MAX_TCP_CONNECTIONS = 4;
+constexpr size_t MAX_TCP_OUTBOUND_INTENTS = tcp_fsm::MAX_TCP_ACTIONS;
+constexpr size_t MAX_TCP_EVENT_INTENTS = tcp_fsm::MAX_TCP_ACTIONS;
+constexpr uint16_t DEFAULT_TCP_WINDOW = 4096;
+
+enum class ReceiveResultKind {
+    Delivered,
+    Drop,
+    NoCapacity,
+};
+
+struct TcpOutboundIntent {
+    ipv4_route::Ipv4Address local_ip;
+    ipv4_route::Ipv4Address remote_ip;
+    uint16_t local_port;
+    uint16_t remote_port;
+    tcp_fsm::TcpSeq seq;
+    tcp_fsm::TcpSeq ack;
+    tcp_fsm::TcpFlags flags;
+    uint16_t window;
+    const uint8_t* payload;
+    uint64_t payload_length;
+};
+
+struct TcpEventIntent {
+    tcp_fsm::TcpActionKind kind;
+    tcp_fsm::TcpConnectionState from;
+    tcp_fsm::TcpConnectionState to;
+    size_t connection_index;
+};
+
+struct TcpEndpointResult {
+    ReceiveResultKind kind;
+    TcpOutboundIntent outbound[MAX_TCP_OUTBOUND_INTENTS];
+    size_t outbound_count;
+    TcpEventIntent events[MAX_TCP_EVENT_INTENTS];
+    size_t event_count;
+    size_t connection_index;
+};
+
+struct TcpConnectionSlot {
+    bool in_use;
+    ipv4_route::Ipv4Address local_ip;
+    ipv4_route::Ipv4Address remote_ip;
+    tcp_fsm::TcpConnection connection;
+};
+
+struct TcpEndpoint {
+    ipv4_route::Ipv4Address local_ip;
+    uint16_t listen_port;
+    TcpConnectionSlot slots[MAX_TCP_CONNECTIONS];
+};
+
+TcpEndpoint make_endpoint(ipv4_route::Ipv4Address local_ip, uint16_t listen_port);
+
+TcpEndpointResult tcp_endpoint_receive(
+    TcpEndpoint& endpoint,
+    const ipv4_route::Ipv4PacketView& packet,
+    const tcp_fsm::TcpSegmentView& tcp
+);
+
+} // namespace tcp_endpoint

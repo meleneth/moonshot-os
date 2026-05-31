@@ -7,6 +7,7 @@
 #include "ipv4_route.hpp"
 #include "metrics.hpp"
 #include "ring_buffer.hpp"
+#include "tcp_endpoint.hpp"
 #include "tcp_fsm.hpp"
 #include "tcp_segment.hpp"
 
@@ -44,6 +45,22 @@ tcp_fsm::TcpConnection tcp_connection(tcp_fsm::TcpConnectionState state) {
         .local_seq = tcp_fsm::TcpSeq{.value = 0},
         .remote_seq_next = tcp_fsm::TcpSeq{.value = 0},
         .trace_id = 7,
+    };
+}
+
+ipv4_route::Ipv4PacketView tcp_endpoint_packet(ipv4_route::Ipv4Address src, ipv4_route::Ipv4Address dst) {
+    return ipv4_route::Ipv4PacketView{
+        .src = src,
+        .dst = dst,
+        .protocol = ipv4_route::IPV4_PROTOCOL_TCP,
+        .ttl = 64,
+        .identification = 0,
+        .fragment_offset = 0,
+        .more_fragments = false,
+        .payload = nullptr,
+        .payload_length = 0,
+        .header_length = ipv4_route::IPV4_MIN_HEADER_SIZE,
+        .total_length = ipv4_route::IPV4_MIN_HEADER_SIZE,
     };
 }
 
@@ -379,6 +396,187 @@ TEST_CASE("TCP non-SYN in Listen is dropped") {
     CHECK(conn.state == tcp_fsm::TcpConnectionState::Listen);
     REQUIRE(result.action_count == 1);
     CHECK(result.actions[0].kind == tcp_fsm::TcpActionKind::Drop);
+}
+
+TEST_CASE("TCP endpoint SYN to listening port allocates connection and emits SYN-ACK") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
+    const ipv4_route::Ipv4PacketView packet = tcp_endpoint_packet(remote, local);
+    const tcp_fsm::TcpSegmentView syn = tcp_fsm_segment(
+        tcp_fsm::TcpSeq{.value = 100},
+        tcp_fsm::TcpSeq{.value = 0},
+        tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false}
+    );
+
+    const tcp_endpoint::TcpEndpointResult result = tcp_endpoint::tcp_endpoint_receive(endpoint, packet, syn);
+
+    CHECK(result.kind == tcp_endpoint::ReceiveResultKind::Delivered);
+    REQUIRE(result.connection_index == 0);
+    CHECK(endpoint.slots[0].in_use);
+    CHECK(endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::SynReceived);
+    CHECK(ipv4_route::addr_eq(endpoint.slots[0].remote_ip, remote));
+    REQUIRE(result.outbound_count == 1);
+    CHECK(result.outbound[0].flags.syn);
+    CHECK(result.outbound[0].flags.ack);
+    CHECK(result.outbound[0].seq.value == 0x1000);
+    CHECK(result.outbound[0].ack.value == 101);
+    REQUIRE(result.event_count == 1);
+    CHECK(result.events[0].kind == tcp_fsm::TcpActionKind::ObserveTransition);
+    CHECK(result.events[0].to == tcp_fsm::TcpConnectionState::SynReceived);
+}
+
+TEST_CASE("TCP endpoint ACK completing handshake emits accepted event") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
+    const ipv4_route::Ipv4PacketView packet = tcp_endpoint_packet(remote, local);
+    const tcp_fsm::TcpSegmentView syn = tcp_fsm_segment(
+        tcp_fsm::TcpSeq{.value = 100},
+        tcp_fsm::TcpSeq{.value = 0},
+        tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false}
+    );
+    REQUIRE(tcp_endpoint::tcp_endpoint_receive(endpoint, packet, syn).kind == tcp_endpoint::ReceiveResultKind::Delivered);
+
+    const tcp_fsm::TcpSegmentView ack = tcp_fsm_segment(
+        tcp_fsm::TcpSeq{.value = 101},
+        tcp_fsm::TcpSeq{.value = 0x1001},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
+    );
+    const tcp_endpoint::TcpEndpointResult result = tcp_endpoint::tcp_endpoint_receive(endpoint, packet, ack);
+
+    CHECK(endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::Established);
+    CHECK(result.outbound_count == 0);
+    REQUIRE(result.event_count == 2);
+    CHECK(result.events[0].kind == tcp_fsm::TcpActionKind::PublishAccepted);
+    CHECK(result.events[1].kind == tcp_fsm::TcpActionKind::ObserveTransition);
+    CHECK(result.events[1].to == tcp_fsm::TcpConnectionState::Established);
+}
+
+TEST_CASE("TCP endpoint payload on established connection emits readable event and ACK intent") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const uint8_t payload[] = {'o', 'k'};
+    tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
+    endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .local_ip = local,
+        .remote_ip = remote,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::Established,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 101},
+            .trace_id = 1,
+        },
+    };
+
+    tcp_fsm::TcpSegmentView data = tcp_fsm_segment(
+        tcp_fsm::TcpSeq{.value = 101},
+        tcp_fsm::TcpSeq{.value = 0x1001},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = true, .ack = true, .urg = false}
+    );
+    data.payload = payload;
+    data.payload_length = sizeof(payload);
+
+    const tcp_endpoint::TcpEndpointResult result =
+        tcp_endpoint::tcp_endpoint_receive(endpoint, tcp_endpoint_packet(remote, local), data);
+
+    REQUIRE(result.event_count == 1);
+    CHECK(result.events[0].kind == tcp_fsm::TcpActionKind::PublishReadable);
+    REQUIRE(result.outbound_count == 1);
+    CHECK(result.outbound[0].flags.ack);
+    CHECK_FALSE(result.outbound[0].flags.syn);
+    CHECK(result.outbound[0].seq.value == 0x1001);
+    CHECK(result.outbound[0].ack.value == 103);
+}
+
+TEST_CASE("TCP endpoint drops segment to unlistened port") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
+    tcp_fsm::TcpSegmentView syn = tcp_fsm_segment(
+        tcp_fsm::TcpSeq{.value = 100},
+        tcp_fsm::TcpSeq{.value = 0},
+        tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false}
+    );
+    syn.dst_port = 81;
+
+    const tcp_endpoint::TcpEndpointResult result =
+        tcp_endpoint::tcp_endpoint_receive(endpoint, tcp_endpoint_packet(remote, local), syn);
+
+    CHECK(result.kind == tcp_endpoint::ReceiveResultKind::Drop);
+    CHECK(result.outbound_count == 0);
+    CHECK(result.event_count == 0);
+}
+
+TEST_CASE("TCP endpoint existing connection lookup uses full four-tuple") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_a = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    constexpr ipv4_route::Ipv4Address remote_b = ipv4_route::ipv4_addr(10, 0, 2, 3);
+    tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
+    endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .local_ip = local,
+        .remote_ip = remote_a,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::Established,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 101},
+            .trace_id = 1,
+        },
+    };
+
+    const tcp_fsm::TcpSegmentView ack = tcp_fsm_segment(
+        tcp_fsm::TcpSeq{.value = 101},
+        tcp_fsm::TcpSeq{.value = 0x1001},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false}
+    );
+
+    const tcp_endpoint::TcpEndpointResult result =
+        tcp_endpoint::tcp_endpoint_receive(endpoint, tcp_endpoint_packet(remote_b, local), ack);
+
+    CHECK(result.kind == tcp_endpoint::ReceiveResultKind::Drop);
+    CHECK(result.connection_index == static_cast<size_t>(-1));
+    CHECK(endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::Established);
+}
+
+TEST_CASE("TCP endpoint full connection table returns no-capacity deterministically") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
+    for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        endpoint.slots[i] = tcp_endpoint::TcpConnectionSlot{
+            .in_use = true,
+            .local_ip = local,
+            .remote_ip = ipv4_route::Ipv4Address{.value = static_cast<uint32_t>(0x0a000202 + i)},
+            .connection = tcp_fsm::TcpConnection{
+                .state = tcp_fsm::TcpConnectionState::Established,
+                .local_port = 80,
+                .remote_port = static_cast<uint16_t>(49152 + i),
+                .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+                .remote_seq_next = tcp_fsm::TcpSeq{.value = 101},
+                .trace_id = static_cast<uint64_t>(i + 1),
+            },
+        };
+    }
+
+    tcp_fsm::TcpSegmentView syn = tcp_fsm_segment(
+        tcp_fsm::TcpSeq{.value = 100},
+        tcp_fsm::TcpSeq{.value = 0},
+        tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false}
+    );
+    syn.src_port = 60000;
+    const ipv4_route::Ipv4Address remote_new = ipv4_route::ipv4_addr(10, 0, 2, 99);
+
+    const tcp_endpoint::TcpEndpointResult result =
+        tcp_endpoint::tcp_endpoint_receive(endpoint, tcp_endpoint_packet(remote_new, local), syn);
+
+    CHECK(result.kind == tcp_endpoint::ReceiveResultKind::NoCapacity);
+    CHECK(result.outbound_count == 0);
+    CHECK(result.event_count == 0);
 }
 
 TEST_CASE("TCP segment parser exposes header fields and borrowed payload view") {
