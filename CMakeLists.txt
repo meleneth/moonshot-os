@@ -26,6 +26,8 @@ add_executable(moonshot_http_pure_tests
     kernel/ipv4_route.cpp
     kernel/metrics.cpp
     kernel/net_dispatch.cpp
+    kernel/tcp_lifecycle.cpp
+    kernel/tcp_tx_lifecycle.cpp
     kernel/tcp_endpoint.cpp
     kernel/tcp_fsm.cpp
     kernel/tcp_segment.cpp
@@ -38,6 +40,7 @@ target_compile_options(moonshot_http_pure_tests PRIVATE -Wall -Wextra)
 target_include_directories(moonshot_http_pure_tests PRIVATE
     kernel
     shared
+    third_party/sml/include
 )
 target_link_libraries(moonshot_http_pure_tests PRIVATE Catch2::Catch2WithMain)
 

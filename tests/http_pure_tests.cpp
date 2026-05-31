@@ -15,6 +15,7 @@
 #include "tcp_endpoint.hpp"
 #include "tcp_fsm.hpp"
 #include "tcp_segment.hpp"
+#include "tcp_tx_lifecycle.hpp"
 #include "udp.hpp"
 #include "udp_endpoint.hpp"
 
@@ -69,6 +70,32 @@ tcp_fsm::TcpConnection tcp_connection(tcp_fsm::TcpConnectionState state) {
         .remote_seq_next = tcp_fsm::TcpSeq{.value = 0},
         .trace_id = 7,
     };
+}
+
+tcp_lifecycle::SlotLifecycle tcp_slot_lifecycle(tcp_fsm::TcpConnectionState state) {
+    tcp_lifecycle::SlotLifecycle lifecycle{};
+    switch (state) {
+    case tcp_fsm::TcpConnectionState::SynReceived:
+        lifecycle.state = tcp_lifecycle::SlotState::SynReceived;
+        break;
+    case tcp_fsm::TcpConnectionState::Established:
+        lifecycle.state = tcp_lifecycle::SlotState::Established;
+        break;
+    case tcp_fsm::TcpConnectionState::CloseWait:
+        lifecycle.state = tcp_lifecycle::SlotState::CloseWait;
+        break;
+    case tcp_fsm::TcpConnectionState::LastAck:
+        lifecycle.state = tcp_lifecycle::SlotState::LastAck;
+        break;
+    case tcp_fsm::TcpConnectionState::TimeWait:
+        lifecycle.state = tcp_lifecycle::SlotState::TimeWait;
+        break;
+    case tcp_fsm::TcpConnectionState::Closed:
+    case tcp_fsm::TcpConnectionState::Listen:
+        lifecycle.state = tcp_lifecycle::SlotState::Free;
+        break;
+    }
+    return lifecycle;
 }
 
 ethernet::EthernetMac mac(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e, uint8_t f) {
@@ -516,6 +543,7 @@ TEST_CASE("TCP HTTP response payload can carry generated content length") {
     };
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -772,6 +800,95 @@ TEST_CASE("TCP local close after response waits in teardown until TX completion"
     CHECK(passive_complete.actions[1].kind == tcp_fsm::TcpActionKind::CloseConnection);
 }
 
+TEST_CASE("TCP slot lifecycle makes normal release path explicit") {
+    tcp_lifecycle::SlotLifecycle lifecycle{};
+    CHECK(lifecycle.state == tcp_lifecycle::SlotState::Free);
+
+    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::AcceptSyn).to ==
+          tcp_lifecycle::SlotState::SynReceived);
+    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::HandshakeComplete).to ==
+          tcp_lifecycle::SlotState::Established);
+    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::HttpRequestDelivered).to ==
+          tcp_lifecycle::SlotState::Established);
+    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::FinalTxQueued).to ==
+          tcp_lifecycle::SlotState::TimeWait);
+    const tcp_lifecycle::Transition final_tx =
+        tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::FinalTxCompleted);
+    CHECK(final_tx.to == tcp_lifecycle::SlotState::Releasing);
+    CHECK(final_tx.release_reason == tcp_lifecycle::ReleaseReason::FinalTxComplete);
+    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::ReleaseCompleted).to ==
+          tcp_lifecycle::SlotState::Free);
+}
+
+TEST_CASE("TCP slot lifecycle records timeout, RST, TX failure, and invalid transitions") {
+    tcp_lifecycle::SlotLifecycle timeout{};
+    REQUIRE(tcp_lifecycle::process(timeout, tcp_lifecycle::SlotEvent::AcceptSyn).valid);
+    const tcp_lifecycle::Transition timed_out = tcp_lifecycle::process(
+        timeout,
+        tcp_lifecycle::SlotEvent::TimeoutExpired,
+        tcp_lifecycle::ReleaseReason::SynReceivedTimeout
+    );
+    CHECK(timed_out.to == tcp_lifecycle::SlotState::Releasing);
+    CHECK(timed_out.release_reason == tcp_lifecycle::ReleaseReason::SynReceivedTimeout);
+
+    tcp_lifecycle::SlotLifecycle rst{};
+    REQUIRE(tcp_lifecycle::process(rst, tcp_lifecycle::SlotEvent::AcceptSyn).valid);
+    REQUIRE(tcp_lifecycle::process(rst, tcp_lifecycle::SlotEvent::HandshakeComplete).valid);
+    const tcp_lifecycle::Transition reset = tcp_lifecycle::process(
+        rst,
+        tcp_lifecycle::SlotEvent::PeerRstReceived,
+        tcp_lifecycle::ReleaseReason::ResetReceived
+    );
+    CHECK(reset.to == tcp_lifecycle::SlotState::Releasing);
+    CHECK(reset.release_reason == tcp_lifecycle::ReleaseReason::ResetReceived);
+
+    tcp_lifecycle::SlotLifecycle tx_failed{};
+    REQUIRE(tcp_lifecycle::process(tx_failed, tcp_lifecycle::SlotEvent::AcceptSyn).valid);
+    REQUIRE(tcp_lifecycle::process(tx_failed, tcp_lifecycle::SlotEvent::HandshakeComplete).valid);
+    REQUIRE(tcp_lifecycle::process(tx_failed, tcp_lifecycle::SlotEvent::FinalTxQueued).valid);
+    const tcp_lifecycle::Transition failed = tcp_lifecycle::process(
+        tx_failed,
+        tcp_lifecycle::SlotEvent::FinalTxFailed,
+        tcp_lifecycle::ReleaseReason::TxAbort
+    );
+    CHECK(failed.to == tcp_lifecycle::SlotState::Releasing);
+    CHECK(failed.release_reason == tcp_lifecycle::ReleaseReason::TxAbort);
+
+    const uint64_t invalid_before = metrics::value(metrics::Counter::TcpLifecycleInvalidTransitionTotal);
+    tcp_lifecycle::SlotLifecycle invalid{};
+    const tcp_lifecycle::Transition bad =
+        tcp_lifecycle::process(invalid, tcp_lifecycle::SlotEvent::FinalTxCompleted);
+    CHECK_FALSE(bad.valid);
+    CHECK(invalid.state == tcp_lifecycle::SlotState::Free);
+    CHECK(metrics::value(metrics::Counter::TcpLifecycleInvalidTransitionTotal) == invalid_before + 1);
+}
+
+TEST_CASE("TCP TX lifecycle models deferred final TX replay and failure") {
+    tcp_tx_lifecycle::Lifecycle deferred{};
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::QueueFrame).valid);
+    CHECK(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::SubmitDeferred).to ==
+          tcp_tx_lifecycle::State::Deferred);
+    CHECK(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::ReplayDeferred).to ==
+          tcp_tx_lifecycle::State::Queued);
+    CHECK(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::Clear).to ==
+          tcp_tx_lifecycle::State::Idle);
+
+    tcp_tx_lifecycle::Lifecycle submitted{};
+    REQUIRE(tcp_tx_lifecycle::process(submitted, tcp_tx_lifecycle::Event::SubmitAttempted).valid);
+    REQUIRE(tcp_tx_lifecycle::process(submitted, tcp_tx_lifecycle::Event::SubmitSucceeded).valid);
+    CHECK(tcp_tx_lifecycle::process(submitted, tcp_tx_lifecycle::Event::TxCompleted).to ==
+          tcp_tx_lifecycle::State::Completed);
+    CHECK(tcp_tx_lifecycle::process(submitted, tcp_tx_lifecycle::Event::Clear).to ==
+          tcp_tx_lifecycle::State::Idle);
+
+    const uint64_t invalid_before = metrics::value(metrics::Counter::TcpTxLifecycleInvalidTransitionTotal);
+    tcp_tx_lifecycle::Lifecycle invalid{};
+    const tcp_tx_lifecycle::Transition bad =
+        tcp_tx_lifecycle::process(invalid, tcp_tx_lifecycle::Event::TxCompleted);
+    CHECK_FALSE(bad.valid);
+    CHECK(metrics::value(metrics::Counter::TcpTxLifecycleInvalidTransitionTotal) == invalid_before + 1);
+}
+
 TEST_CASE("TCP non-SYN in Listen is dropped") {
     tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Listen);
     tcp_fsm::TcpSegmentView ack = tcp_fsm_segment(
@@ -849,6 +966,7 @@ TEST_CASE("TCP endpoint payload on established connection emits readable event a
     tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
     endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
         .local_ip = local,
         .remote_ip = remote,
         .connection = tcp_fsm::TcpConnection{
@@ -907,6 +1025,7 @@ TEST_CASE("TCP endpoint existing connection lookup uses full four-tuple") {
     tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
     endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
         .local_ip = local,
         .remote_ip = remote_a,
         .connection = tcp_fsm::TcpConnection{
@@ -939,6 +1058,7 @@ TEST_CASE("TCP endpoint full connection table returns no-capacity deterministica
     for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
         endpoint.slots[i] = tcp_endpoint::TcpConnectionSlot{
             .in_use = true,
+            .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
             .local_ip = local,
             .remote_ip = ipv4_route::Ipv4Address{.value = static_cast<uint32_t>(0x0a000202 + i)},
             .connection = tcp_fsm::TcpConnection{
@@ -2375,6 +2495,7 @@ TEST_CASE("Net dispatch sends TCP payload on established connection with resolve
     };
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -2429,6 +2550,7 @@ TEST_CASE("Net dispatch final TCP response is released only after TX completion"
     };
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::CloseWait),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -2447,7 +2569,7 @@ TEST_CASE("Net dispatch final TCP response is released only after TX completion"
     const size_t action = first_transmit_action(result);
     REQUIRE(action != static_cast<size_t>(-1));
     CHECK(stack.tcp_endpoint.slots[0].in_use);
-    CHECK_FALSE(stack.tcp_endpoint.slots[0].close_after_tx_pending);
+    CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::CloseWait);
     CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::CloseWait);
     CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001);
 
@@ -2471,7 +2593,7 @@ TEST_CASE("Net dispatch final TCP response is released only after TX completion"
     const net_dispatch::NetDispatchResult submitted =
         net_dispatch::net_tcp_final_tx_submitted(stack, 0, static_cast<uint32_t>(tx.payload_length));
     CHECK(stack.tcp_endpoint.slots[0].in_use);
-    CHECK(stack.tcp_endpoint.slots[0].close_after_tx_pending);
+    CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::LastAck);
     CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::LastAck);
     CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001 + sizeof(payload) + 1);
     bool observed_last_ack = false;
@@ -2515,6 +2637,7 @@ TEST_CASE("Net dispatch failed final TX submission does not release connection")
     };
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::CloseWait),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -2532,7 +2655,7 @@ TEST_CASE("Net dispatch failed final TX submission does not release connection")
     REQUIRE(first_transmit_action(result) != static_cast<size_t>(-1));
 
     CHECK(stack.tcp_endpoint.slots[0].in_use);
-    CHECK_FALSE(stack.tcp_endpoint.slots[0].close_after_tx_pending);
+    CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::CloseWait);
     CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::CloseWait);
     CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001);
 }
@@ -2592,7 +2715,7 @@ TEST_CASE("Repeated short TCP HTTP responses reuse connection slots after close"
             );
         REQUIRE(submitted.action_count >= 1);
         CHECK(stack.tcp_endpoint.slots[0].in_use);
-        CHECK(stack.tcp_endpoint.slots[0].close_after_tx_pending);
+        CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::TimeWait);
 
         const net_dispatch::NetDispatchResult completed =
             net_dispatch::net_tcp_final_tx_completed(stack, 0);
@@ -2693,6 +2816,7 @@ TEST_CASE("Closed TCP slots are not counted as allocated and are released by inv
     tcp_endpoint::TcpEndpoint endpoint = tcp_endpoint::make_endpoint(local, 80);
     endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Closed),
         .local_ip = local,
         .remote_ip = remote,
         .connection = tcp_fsm::TcpConnection{
@@ -2717,7 +2841,7 @@ TEST_CASE("Aborted final TCP TX releases the slot through canonical release path
     net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
-        .close_after_tx_pending = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::LastAck),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -2749,6 +2873,7 @@ TEST_CASE("Net dispatch TCP payload send rejects wrong state and oversized paylo
     net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::SynReceived),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -2769,6 +2894,7 @@ TEST_CASE("Net dispatch TCP payload send rejects wrong state and oversized paylo
     CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001);
 
     stack.tcp_endpoint.slots[0].connection.state = tcp_fsm::TcpConnectionState::Established;
+    stack.tcp_endpoint.slots[0].lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established);
     std::array<uint8_t, net_dispatch::NET_FRAME_BUFFER_SIZE> too_large{};
     const net_dispatch::NetDispatchResult oversized =
         net_dispatch::net_send_tcp_payload(stack, 0, too_large.data(), too_large.size());

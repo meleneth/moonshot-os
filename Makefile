@@ -19,7 +19,8 @@ KERNEL_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
 	-mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
 	-Wall -Wextra -O2 -g \
 	-nostdlib -static \
-	-DMOONSHOT_KERNEL_ABI
+	-DMOONSHOT_KERNEL_ABI \
+	-Ithird_party/sml/include
 
 USER_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
 	-fno-stack-protector -fno-pie -no-pie \
@@ -37,7 +38,7 @@ endif
 
 ifeq ($(MOONSHOT_SML_TEST),1)
 KERNEL_SRCS += kernel/sml_smoke.cpp
-KERNEL_CXXFLAGS += -DMOONSHOT_SML_TEST -Ithird_party/sml/include
+KERNEL_CXXFLAGS += -DMOONSHOT_SML_TEST
 KERNEL_EXTRA_DEPS += third_party/sml/include/boost/sml.hpp
 endif
 

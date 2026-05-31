@@ -2,6 +2,7 @@
 
 #include "ipv4_route.hpp"
 #include "tcp_fsm.hpp"
+#include "tcp_lifecycle.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -40,13 +41,7 @@ struct TcpEventIntent {
     size_t connection_index;
 };
 
-enum class TcpReleaseReason {
-    FinalTxComplete,
-    ResetReceived,
-    TxAbort,
-    SynReceivedTimeout,
-    ClosedInvariant,
-};
+using TcpReleaseReason = tcp_lifecycle::ReleaseReason;
 
 struct TcpEndpointResult {
     ReceiveResultKind kind;
@@ -75,7 +70,7 @@ struct PacketBuildOutput {
 
 struct TcpConnectionSlot {
     bool in_use = false;
-    bool close_after_tx_pending = false;
+    tcp_lifecycle::SlotLifecycle lifecycle;
     uint64_t age_ticks = 0;
     uint64_t last_activity_tick = 0;
     tcp_fsm::TcpActionKind last_event = tcp_fsm::TcpActionKind::Drop;
@@ -102,6 +97,12 @@ bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_in
 bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index, TcpReleaseReason reason);
 size_t tcp_endpoint_active_connection_count(const TcpEndpoint& endpoint);
 size_t tcp_endpoint_tick(TcpEndpoint& endpoint);
+tcp_lifecycle::Transition tcp_endpoint_apply_lifecycle_event(
+    TcpEndpoint& endpoint,
+    size_t connection_index,
+    tcp_lifecycle::SlotEvent event,
+    TcpReleaseReason reason = TcpReleaseReason::FinalTxComplete
+);
 
 PacketBuildOutput build_ipv4_tcp_packet(
     const TcpOutboundIntent& intent,

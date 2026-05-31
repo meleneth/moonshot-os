@@ -7,7 +7,7 @@ namespace metrics {
 
 constexpr uint32_t MAGIC = 0x544d534d; // "MSMT", little-endian on the wire.
 constexpr uint16_t VERSION = 1;
-constexpr uint16_t MAX_ENTRIES = 17;
+constexpr uint16_t MAX_ENTRIES = 24;
 
 enum class Counter : uint16_t {
     VirtioRxFramesTotal = 1,
@@ -27,6 +27,13 @@ enum class Counter : uint16_t {
     EventsDeliveredTotal = 15,
     HttpEventsDeliveredTotal = 16,
     EventLifecycleRejectsTotal = 17,
+    TcpLifecycleTransitionTotal = 18,
+    TcpLifecycleInvalidTransitionTotal = 19,
+    TcpReleaseTotal = 20,
+    TcpTxLifecycleTransitionTotal = 21,
+    TcpTxLifecycleInvalidTransitionTotal = 22,
+    TcpTxFailureTotal = 23,
+    TcpTimeoutReleaseTotal = 24,
 };
 
 struct Entry {

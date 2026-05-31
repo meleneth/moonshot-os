@@ -657,7 +657,10 @@ NetDispatchResult net_tcp_final_tx_submitted(
     }
 
     tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[connection_index];
-    if (!slot.in_use || slot.close_after_tx_pending) {
+    if (!slot.in_use ||
+        slot.lifecycle.state == tcp_lifecycle::SlotState::LastAck ||
+        slot.lifecycle.state == tcp_lifecycle::SlotState::TimeWait ||
+        slot.lifecycle.state == tcp_lifecycle::SlotState::Releasing) {
         emit_drop(result);
         return result;
     }
@@ -667,10 +670,18 @@ NetDispatchResult net_tcp_final_tx_submitted(
     if (has_action(close, tcp_fsm::TcpActionKind::Drop)) {
         return result;
     }
+    const tcp_lifecycle::Transition queued = tcp_endpoint::tcp_endpoint_apply_lifecycle_event(
+        stack.tcp_endpoint,
+        connection_index,
+        tcp_lifecycle::SlotEvent::FinalTxQueued
+    );
+    if (!queued.valid) {
+        emit_drop(result);
+        return result;
+    }
 
     slot.connection.local_seq = tcp_fsm::seq_add(slot.connection.local_seq, payload_length);
     slot.connection.local_seq = tcp_fsm::seq_add(slot.connection.local_seq, 1);
-    slot.close_after_tx_pending = true;
     return result;
 }
 
@@ -682,16 +693,32 @@ NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_
     }
 
     tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[connection_index];
-    if (!slot.in_use || !slot.close_after_tx_pending) {
+    if (!slot.in_use ||
+        (slot.lifecycle.state != tcp_lifecycle::SlotState::LastAck &&
+         slot.lifecycle.state != tcp_lifecycle::SlotState::TimeWait)) {
         emit_drop(result);
         return result;
     }
 
-    const tcp_fsm::TcpStepResult close = tcp_fsm::tcp_complete_close_after_tx(slot.connection);
-    emit_tcp_close_step_actions(result, close, connection_index);
-    if (!has_action(close, tcp_fsm::TcpActionKind::CloseConnection)) {
+    const tcp_fsm::TcpConnectionState from = slot.connection.state;
+    const tcp_lifecycle::Transition completed = tcp_endpoint::tcp_endpoint_apply_lifecycle_event(
+        stack.tcp_endpoint,
+        connection_index,
+        tcp_lifecycle::SlotEvent::FinalTxCompleted,
+        tcp_endpoint::TcpReleaseReason::FinalTxComplete
+    );
+    if (!completed.valid) {
+        emit_drop(result);
         return result;
     }
+    emit_tcp_lifecycle_action(
+        result,
+        NetActionKind::ObserveTransition,
+        tcp_fsm::TcpActionKind::ObserveTransition,
+        from,
+        tcp_fsm::TcpConnectionState::Closed,
+        connection_index
+    );
 
     if (tcp_endpoint::tcp_endpoint_release_connection(
             stack.tcp_endpoint,
@@ -746,26 +773,21 @@ NetDispatchResult net_tcp_tick(NetStack& stack) {
         if (!slot.in_use) {
             continue;
         }
-        if (slot.connection.state == tcp_fsm::TcpConnectionState::Closed) {
-            if (tcp_endpoint::tcp_endpoint_release_connection(
-                    stack.tcp_endpoint,
-                    i,
-                    tcp_endpoint::TcpReleaseReason::ClosedInvariant
-                )) {
-                emit_tcp_lifecycle_action(
-                    result,
-                    NetActionKind::TcpConnectionReleased,
-                    tcp_fsm::TcpActionKind::CloseConnection,
-                    tcp_fsm::TcpConnectionState::Closed,
-                    tcp_fsm::TcpConnectionState::Closed,
-                    i,
-                    tcp_endpoint::TcpReleaseReason::ClosedInvariant
-                );
-            }
+        if (slot.lifecycle.state == tcp_lifecycle::SlotState::Free) {
+            stack.tcp_endpoint.slots[i] = tcp_endpoint::TcpConnectionSlot{};
+            emit_tcp_lifecycle_action(
+                result,
+                NetActionKind::TcpConnectionReleased,
+                tcp_fsm::TcpActionKind::CloseConnection,
+                tcp_fsm::TcpConnectionState::Closed,
+                tcp_fsm::TcpConnectionState::Closed,
+                i,
+                tcp_endpoint::TcpReleaseReason::ClosedInvariant
+            );
             continue;
         }
         ++slot.age_ticks;
-        if (slot.connection.state == tcp_fsm::TcpConnectionState::SynReceived &&
+        if (slot.lifecycle.state == tcp_lifecycle::SlotState::SynReceived &&
             slot.age_ticks - slot.last_activity_tick >= 200) {
             if (tcp_endpoint::tcp_endpoint_release_connection(
                     stack.tcp_endpoint,
