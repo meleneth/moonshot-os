@@ -19,6 +19,7 @@ add_executable(moonshot_http_pure_tests
     kernel/http_parse.cpp
     kernel/http_ingress.cpp
     kernel/http_lifecycle.cpp
+    kernel/ipv4_route.cpp
     kernel/metrics.cpp
     kernel/tcp_fsm.cpp
     kernel/tcp_segment.cpp

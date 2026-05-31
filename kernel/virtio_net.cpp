@@ -2,10 +2,12 @@
 
 #include "arch/x86_64.hpp"
 #include "http.hpp"
+#include "ipv4_route.hpp"
 #include "metrics.hpp"
 #include "mm/physical_allocator.hpp"
 #include "pci.hpp"
 #include "serial.hpp"
+#include "tcp_segment.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -44,10 +46,12 @@ constexpr uint16_t TX_HEADER_DESC = 0;
 constexpr uint16_t TX_PAYLOAD_DESC = 1;
 constexpr uint32_t FRAME_BUFFER_SIZE = 2048;
 constexpr uint16_t ETH_HEADER_SIZE = 14;
+constexpr uint16_t ETHERTYPE_IPV4 = 0x0800;
 constexpr uint16_t MOONSHOT_HTTP_ETHERTYPE = 0x88b6;
 constexpr uint16_t MOONSHOT_METRICS_ETHERTYPE = 0x88b7;
 constexpr uint16_t MOONSHOT_METRICS_REQUEST_ETHERTYPE = 0x88b8;
 constexpr uint64_t PAGE_SIZE = 4096;
+constexpr ipv4_route::Ipv4Address MOONSHOT_IPV4_ADDRESS = ipv4_route::ipv4_addr(10, 0, 2, 15);
 
 struct [[gnu::packed]] VirtqDesc {
     uint64_t addr;
@@ -258,6 +262,54 @@ void log_eth_summary(const uint8_t* frame, uint32_t len) {
     serial::write("\n");
 }
 
+void log_ipv4_addr(ipv4_route::Ipv4Address addr) {
+    serial::write_hex((addr.value >> 24) & 0xff);
+    serial::write(".");
+    serial::write_hex((addr.value >> 16) & 0xff);
+    serial::write(".");
+    serial::write_hex((addr.value >> 8) & 0xff);
+    serial::write(".");
+    serial::write_hex(addr.value & 0xff);
+}
+
+void dispatch_ipv4_packet(const uint8_t* packet, uint64_t size) {
+    const ipv4_route::RouteConfig config{
+        .local_address = MOONSHOT_IPV4_ADDRESS,
+        .accept_limited_broadcast = true,
+    };
+    const ipv4_route::RouteResult route = ipv4_route::route_packet(config, packet, size);
+    if (route.action != ipv4_route::RouteActionKind::DeliverTcp) {
+        serial::write("ipv4 route drop reason ");
+        serial::write_hex(static_cast<uint64_t>(route.drop_reason));
+        serial::write(" parse ");
+        serial::write_hex(static_cast<uint64_t>(route.parse_result));
+        serial::write("\n");
+        return;
+    }
+
+    tcp_segment::ParsedSegment tcp{};
+    const tcp_segment::ParseResult parsed =
+        tcp_segment::parse_segment(route.packet.payload, route.packet.payload_length, &tcp);
+    if (parsed != tcp_segment::ParseResult::Ok) {
+        serial::write("ipv4 TCP parse failed ");
+        serial::write_hex(static_cast<uint64_t>(parsed));
+        serial::write("\n");
+        return;
+    }
+
+    serial::write("ipv4 TCP ");
+    log_ipv4_addr(route.packet.src);
+    serial::write(":");
+    serial::write_hex(tcp.view.src_port);
+    serial::write(" -> ");
+    log_ipv4_addr(route.packet.dst);
+    serial::write(":");
+    serial::write_hex(tcp.view.dst_port);
+    serial::write(" payload ");
+    serial::write_hex(tcp.view.payload_length);
+    serial::write("\n");
+}
+
 void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
     log_eth_summary(frame, len);
     if (len < ETH_HEADER_SIZE) {
@@ -271,6 +323,11 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
 
     if (ethertype == MOONSHOT_METRICS_REQUEST_ETHERTYPE) {
         virtio_net::send_metrics_frame();
+        return;
+    }
+
+    if (ethertype == ETHERTYPE_IPV4) {
+        dispatch_ipv4_packet(frame + ETH_HEADER_SIZE, len - ETH_HEADER_SIZE);
         return;
     }
 

@@ -4,6 +4,7 @@
 #include "http_ingress.hpp"
 #include "http_lifecycle.hpp"
 #include "http_parse.hpp"
+#include "ipv4_route.hpp"
 #include "metrics.hpp"
 #include "ring_buffer.hpp"
 #include "tcp_fsm.hpp"
@@ -491,4 +492,103 @@ TEST_CASE("TCP segment builder rejects malformed shapes without writing past cap
     request.payload = payload;
     CHECK(tcp_segment::build_segment(request, bytes, sizeof(bytes)).result == tcp_segment::BuildResult::BufferTooSmall);
     CHECK(tcp_segment::build_segment(request, nullptr, sizeof(bytes)).result == tcp_segment::BuildResult::NullOutput);
+}
+
+TEST_CASE("IPv4 router delivers local TCP payload") {
+    const uint8_t packet[] = {
+        0x45, 0x00, 0x00, 0x28,
+        0x12, 0x34, 0x00, 0x00,
+        0x40, 0x06, 0x00, 0x00,
+        10, 0, 2, 2,
+        10, 0, 2, 15,
+        0xc0, 0x00, 0x00, 0x50,
+        0x01, 0x02, 0x03, 0x04,
+        0x05, 0x06, 0x07, 0x08,
+        0x50, 0x10, 0x20, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    };
+    const ipv4_route::RouteConfig config{
+        .local_address = ipv4_route::ipv4_addr(10, 0, 2, 15),
+        .accept_limited_broadcast = true,
+    };
+
+    const ipv4_route::RouteResult route = ipv4_route::route_packet(config, packet, sizeof(packet));
+
+    CHECK(route.action == ipv4_route::RouteActionKind::DeliverTcp);
+    CHECK(route.drop_reason == ipv4_route::DropReason::None);
+    CHECK(route.parse_result == ipv4_route::ParseResult::Ok);
+    CHECK(ipv4_route::addr_eq(route.packet.src, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+    CHECK(ipv4_route::addr_eq(route.packet.dst, config.local_address));
+    CHECK(route.packet.protocol == ipv4_route::IPV4_PROTOCOL_TCP);
+    REQUIRE(route.packet.payload_length == tcp_segment::TCP_MIN_HEADER_SIZE);
+    REQUIRE(route.packet.payload == packet + ipv4_route::IPV4_MIN_HEADER_SIZE);
+}
+
+TEST_CASE("IPv4 router drops packets not addressed to local host") {
+    uint8_t packet[] = {
+        0x45, 0x00, 0x00, 0x14,
+        0x00, 0x01, 0x00, 0x00,
+        0x40, 0x06, 0x00, 0x00,
+        10, 0, 2, 2,
+        10, 0, 2, 99,
+    };
+    const ipv4_route::RouteConfig config{
+        .local_address = ipv4_route::ipv4_addr(10, 0, 2, 15),
+        .accept_limited_broadcast = false,
+    };
+
+    const ipv4_route::RouteResult route = ipv4_route::route_packet(config, packet, sizeof(packet));
+
+    CHECK(route.action == ipv4_route::RouteActionKind::Drop);
+    CHECK(route.drop_reason == ipv4_route::DropReason::NotForLocalAddress);
+    CHECK(route.parse_result == ipv4_route::ParseResult::Ok);
+}
+
+TEST_CASE("IPv4 router drops unsupported protocols and fragments") {
+    uint8_t udp_packet[] = {
+        0x45, 0x00, 0x00, 0x14,
+        0x00, 0x01, 0x00, 0x00,
+        0x40, 0x11, 0x00, 0x00,
+        10, 0, 2, 2,
+        10, 0, 2, 15,
+    };
+    uint8_t fragment[] = {
+        0x45, 0x00, 0x00, 0x14,
+        0x00, 0x01, 0x20, 0x00,
+        0x40, 0x06, 0x00, 0x00,
+        10, 0, 2, 2,
+        10, 0, 2, 15,
+    };
+    const ipv4_route::RouteConfig config{
+        .local_address = ipv4_route::ipv4_addr(10, 0, 2, 15),
+        .accept_limited_broadcast = true,
+    };
+
+    const ipv4_route::RouteResult udp_route = ipv4_route::route_packet(config, udp_packet, sizeof(udp_packet));
+    CHECK(udp_route.action == ipv4_route::RouteActionKind::Drop);
+    CHECK(udp_route.drop_reason == ipv4_route::DropReason::UnsupportedProtocol);
+
+    const ipv4_route::RouteResult fragment_route = ipv4_route::route_packet(config, fragment, sizeof(fragment));
+    CHECK(fragment_route.action == ipv4_route::RouteActionKind::Drop);
+    CHECK(fragment_route.drop_reason == ipv4_route::DropReason::Fragmented);
+}
+
+TEST_CASE("IPv4 parser validates version header and total length") {
+    uint8_t not_ipv4[ipv4_route::IPV4_MIN_HEADER_SIZE]{};
+    not_ipv4[0] = 0x65;
+    ipv4_route::Ipv4PacketView view{};
+    CHECK(ipv4_route::parse_packet(not_ipv4, sizeof(not_ipv4), &view) == ipv4_route::ParseResult::NotIpv4);
+
+    uint8_t short_total[ipv4_route::IPV4_MIN_HEADER_SIZE]{};
+    short_total[0] = 0x45;
+    short_total[3] = 0x10;
+    CHECK(ipv4_route::parse_packet(short_total, sizeof(short_total), &view) == ipv4_route::ParseResult::TotalLengthTooSmall);
+
+    uint8_t truncated[ipv4_route::IPV4_MIN_HEADER_SIZE]{};
+    truncated[0] = 0x45;
+    truncated[3] = 0x28;
+    CHECK(ipv4_route::parse_packet(truncated, sizeof(truncated), &view) == ipv4_route::ParseResult::TotalLengthTruncated);
+
+    CHECK(ipv4_route::parse_packet(nullptr, sizeof(truncated), &view) == ipv4_route::ParseResult::NullInput);
+    CHECK(ipv4_route::parse_packet(truncated, sizeof(truncated), nullptr) == ipv4_route::ParseResult::NullOutput);
 }
