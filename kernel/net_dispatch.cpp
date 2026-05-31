@@ -67,6 +67,37 @@ void publish_frame(NetDispatchResult& result, size_t frame_index, uint32_t frame
     );
 }
 
+bool append_ipv4_frame(
+    NetDispatchResult& result,
+    const NetStack& stack,
+    ethernet::EthernetMac destination_mac,
+    const uint8_t* packet,
+    uint64_t packet_size
+) {
+    size_t frame_index = NET_NO_FRAME_INDEX;
+    uint8_t* frame = reserve_frame(result, &frame_index);
+    if (frame == nullptr) {
+        emit_drop(result);
+        return false;
+    }
+
+    const arp::OutboundEthernetOutput built = arp::build_ipv4_ethernet_frame(
+        stack.local_mac,
+        destination_mac,
+        packet,
+        packet_size,
+        frame,
+        NET_FRAME_BUFFER_SIZE
+    );
+    if (built.result != arp::OutboundEthernetResult::Ok) {
+        emit_drop(result);
+        return false;
+    }
+
+    publish_frame(result, frame_index, static_cast<uint32_t>(built.size));
+    return true;
+}
+
 void translate_tcp_event(
     NetDispatchResult& result,
     const tcp_endpoint::TcpEventIntent& event,
@@ -160,27 +191,7 @@ void emit_ipv4_frame(
     const uint8_t* packet,
     uint64_t packet_size
 ) {
-    size_t frame_index = NET_NO_FRAME_INDEX;
-    uint8_t* frame = reserve_frame(result, &frame_index);
-    if (frame == nullptr) {
-        emit_drop(result);
-        return;
-    }
-
-    const arp::OutboundEthernetOutput built = arp::build_ipv4_ethernet_frame(
-        stack.local_mac,
-        destination_mac,
-        packet,
-        packet_size,
-        frame,
-        NET_FRAME_BUFFER_SIZE
-    );
-    if (built.result != arp::OutboundEthernetResult::Ok) {
-        emit_drop(result);
-        return;
-    }
-
-    publish_frame(result, frame_index, static_cast<uint32_t>(built.size));
+    append_ipv4_frame(result, stack, destination_mac, packet, packet_size);
 }
 
 void emit_tcp_outbound(
@@ -351,6 +362,86 @@ NetDispatchResult net_receive_ethernet_frame(
     }
     if (parsed.ethertype == ethernet::ETHERTYPE_IPV4) {
         dispatch_ipv4(result, stack, parsed);
+        return result;
+    }
+
+    emit_drop(result);
+    return result;
+}
+
+NetDispatchResult net_send_tcp_payload(
+    NetStack& stack,
+    size_t connection_index,
+    const uint8_t* payload,
+    uint32_t payload_length
+) {
+    NetDispatchResult result{};
+    constexpr uint32_t MAX_IPV4_PACKET_SIZE =
+        NET_FRAME_BUFFER_SIZE - ethernet::ETHERNET_HEADER_SIZE;
+    constexpr uint32_t MAX_TCP_PAYLOAD_SIZE =
+        MAX_IPV4_PACKET_SIZE - tcp_endpoint::IPV4_TCP_HEADER_SIZE;
+
+    if (payload_length != 0 && payload == nullptr) {
+        emit_drop(result);
+        return result;
+    }
+    if (payload_length > MAX_TCP_PAYLOAD_SIZE) {
+        emit_drop(result);
+        return result;
+    }
+    if (connection_index >= tcp_endpoint::MAX_TCP_CONNECTIONS) {
+        emit_drop(result);
+        return result;
+    }
+
+    tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[connection_index];
+    if (!slot.in_use || slot.connection.state != tcp_fsm::TcpConnectionState::Established) {
+        emit_drop(result);
+        return result;
+    }
+
+    const tcp_endpoint::TcpOutboundIntent intent{
+        .local_ip = slot.local_ip,
+        .remote_ip = slot.remote_ip,
+        .local_port = slot.connection.local_port,
+        .remote_port = slot.connection.remote_port,
+        .seq = slot.connection.local_seq,
+        .ack = slot.connection.remote_seq_next,
+        .flags = tcp_fsm::TcpFlags{
+            .fin = false,
+            .syn = false,
+            .rst = false,
+            .psh = payload_length != 0,
+            .ack = true,
+            .urg = false,
+        },
+        .window = tcp_endpoint::DEFAULT_TCP_WINDOW,
+        .payload = payload,
+        .payload_length = payload_length,
+    };
+
+    uint8_t ipv4_packet[MAX_IPV4_PACKET_SIZE]{};
+    const tcp_endpoint::PacketBuildOutput packet =
+        tcp_endpoint::build_ipv4_tcp_packet(intent, ipv4_packet, sizeof(ipv4_packet));
+    if (packet.result != tcp_endpoint::PacketBuildResult::Ok) {
+        emit_drop(result);
+        return result;
+    }
+
+    const arp::ArpResolutionResult resolved =
+        arp::arp_cache_resolve_ipv4(stack.arp_cache, stack.local_mac, stack.local_ip, slot.remote_ip);
+    if (resolved.kind == arp::ArpResolutionKind::Resolved) {
+        if (append_ipv4_frame(result, stack, resolved.destination_mac, ipv4_packet, packet.size)) {
+            slot.connection.local_seq = tcp_fsm::seq_add(slot.connection.local_seq, payload_length);
+        }
+        return result;
+    }
+    if (resolved.kind == arp::ArpResolutionKind::ArpRequest) {
+        emit_arp_request_frame(result, stack, slot.remote_ip);
+        return result;
+    }
+    if (resolved.kind == arp::ArpResolutionKind::Pending) {
+        emit_drop(result);
         return result;
     }
 

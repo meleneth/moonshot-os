@@ -472,10 +472,10 @@ void handle_tcp_readable_action(const net_dispatch::NetAction& action) {
     serial::write("virtio-net TCP HTTP bridge request line: ");
     serial::write(reinterpret_cast<const char*>(request_line), static_cast<size_t>(request_line_size));
     serial::write("\n");
-    const bool submitted = http::submit_request_line(
+    const bool submitted = http::submit_tcp_request_line(
         request_line,
         request_line_size,
-        http::HttpIngressSource::Network
+        action.connection_index
     );
     serial::write("virtio-net TCP HTTP bridge submit ");
     serial::write(submitted ? "accepted\n" : "rejected\n");
@@ -827,6 +827,38 @@ void send_metrics_frame() {
     }
 
     send_ethernet_frame(frame, static_cast<uint32_t>(built.size));
+}
+
+bool send_tcp_http_response(size_t connection_index, const uint8_t* payload, uint64_t payload_length) {
+    if (!net.ready) {
+        return false;
+    }
+    if (payload_length > UINT32_MAX) {
+        serial::write("virtio-net TCP HTTP response too large\n");
+        return false;
+    }
+
+    serial::write("virtio-net TCP HTTP response bridge conn ");
+    serial::write_hex(connection_index);
+    serial::write(" payload_len ");
+    serial::write_hex(payload_length);
+    serial::write("\n");
+
+    const net_dispatch::NetDispatchResult result = net_dispatch::net_send_tcp_payload(
+        net_stack,
+        connection_index,
+        payload,
+        static_cast<uint32_t>(payload_length)
+    );
+    handle_net_dispatch_result(result);
+
+    bool transmitted = false;
+    for (size_t i = 0; i < result.action_count; ++i) {
+        transmitted = transmitted || result.actions[i].kind == net_dispatch::NetActionKind::TransmitFrame;
+    }
+    serial::write("virtio-net TCP HTTP response bridge ");
+    serial::write(transmitted ? "transmitted\n" : "not transmitted\n");
+    return transmitted;
 }
 
 } // namespace virtio_net

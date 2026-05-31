@@ -2160,3 +2160,97 @@ TEST_CASE("Net dispatch final ACK establishes connection and payload emits reada
     CHECK(tcp.view.flags.ack);
     CHECK(tcp.view.ack.value == 101 + sizeof(payload));
 }
+
+TEST_CASE("Net dispatch sends TCP payload on established connection with resolved ARP") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
+    const uint8_t payload[] = {'H', 'T', 'T', 'P'};
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    stack.arp_cache.entries[0] = arp::ArpCacheEntry{
+        .ip = remote_ip,
+        .mac = remote_mac,
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+    stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .local_ip = local_ip,
+        .remote_ip = remote_ip,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::Established,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 101},
+            .trace_id = 1,
+        },
+    };
+
+    const net_dispatch::NetDispatchResult result =
+        net_dispatch::net_send_tcp_payload(stack, 0, payload, sizeof(payload));
+
+    const size_t action = first_transmit_action(result);
+    REQUIRE(action != static_cast<size_t>(-1));
+    CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001 + sizeof(payload));
+    const net_dispatch::NetAction& tx = result.actions[action];
+    ethernet::EthernetFrameView frame{};
+    REQUIRE(ethernet::parse_ethernet_frame(result.frames[tx.frame_index].bytes, tx.frame_size, &frame) ==
+            ethernet::ParseResult::Ok);
+    CHECK(ethernet::mac_eq(frame.dst, remote_mac));
+    CHECK(frame.ethertype == ethernet::ETHERTYPE_IPV4);
+    ipv4_route::Ipv4PacketView ipv4{};
+    REQUIRE(ipv4_route::parse_packet(frame.payload, frame.payload_length, &ipv4) == ipv4_route::ParseResult::Ok);
+    tcp_segment::ParsedSegment tcp{};
+    REQUIRE(tcp_segment::parse_segment(ipv4.payload, ipv4.payload_length, &tcp) == tcp_segment::ParseResult::Ok);
+    CHECK(tcp.view.src_port == 80);
+    CHECK(tcp.view.dst_port == 49152);
+    CHECK(tcp.view.seq.value == 0x1001);
+    CHECK(tcp.view.ack.value == 101);
+    CHECK(tcp.view.flags.ack);
+    CHECK(tcp.view.flags.psh);
+    REQUIRE(tcp.view.payload_length == sizeof(payload));
+    CHECK(tcp.view.payload[0] == 'H');
+    CHECK(tcp.view.payload[3] == 'P');
+}
+
+TEST_CASE("Net dispatch TCP payload send rejects wrong state and oversized payload deterministically") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .local_ip = local_ip,
+        .remote_ip = remote_ip,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::SynReceived,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 101},
+            .trace_id = 1,
+        },
+    };
+    const uint8_t payload[] = {'x'};
+
+    const net_dispatch::NetDispatchResult closed =
+        net_dispatch::net_send_tcp_payload(stack, 0, payload, sizeof(payload));
+    REQUIRE(closed.action_count == 1);
+    CHECK(closed.actions[0].kind == net_dispatch::NetActionKind::Drop);
+    CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001);
+
+    stack.tcp_endpoint.slots[0].connection.state = tcp_fsm::TcpConnectionState::Established;
+    std::array<uint8_t, net_dispatch::NET_FRAME_BUFFER_SIZE> too_large{};
+    const net_dispatch::NetDispatchResult oversized =
+        net_dispatch::net_send_tcp_payload(stack, 0, too_large.data(), too_large.size());
+    REQUIRE(oversized.action_count == 1);
+    CHECK(oversized.actions[0].kind == net_dispatch::NetActionKind::Drop);
+    CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001);
+
+    const net_dispatch::NetDispatchResult wrong_id =
+        net_dispatch::net_send_tcp_payload(stack, tcp_endpoint::MAX_TCP_CONNECTIONS, payload, sizeof(payload));
+    REQUIRE(wrong_id.action_count == 1);
+    CHECK(wrong_id.actions[0].kind == net_dispatch::NetActionKind::Drop);
+}

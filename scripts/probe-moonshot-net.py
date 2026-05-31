@@ -205,6 +205,7 @@ def parse_tcp_segment(ipv4, src_ip, dst_ip):
         "flags": payload[13],
         "checksum": struct.unpack("!H", payload[16:18])[0],
         "checksum_ok": ones_complement_checksum(pseudo_header + segment) == 0,
+        "payload": payload[data_offset:],
         "payload_length": len(payload) - data_offset,
     }
 
@@ -421,10 +422,11 @@ def main():
         )
         sock.sendto(http_segment, qemu_addr)
         print("PASS HTTP GET segment sent")
-        decoded = receive_until(sock, time.monotonic() + args.timeout)
+        decoded = receive_until(sock, time.monotonic() + args.timeout * 2.0)
 
         expected_ack = probe_seq_next + len(HTTP_GET_PAYLOAD)
         tcp_ack = None
+        http_response = None
         for frame in decoded:
             ipv4 = frame.get("ipv4")
             tcp = frame.get("tcp")
@@ -439,14 +441,55 @@ def main():
                 and tcp["checksum_ok"]
                 and tcp["ack"] == expected_ack
             ):
-                tcp_ack = frame
-                break
+                if tcp["payload_length"] == 0 and tcp_ack is None:
+                    tcp_ack = frame
+                if tcp["payload_length"] > 0 and http_response is None:
+                    http_response = frame
 
         if tcp_ack is None:
             print("FAIL HTTP GET did not produce expected Moonshot TCP ACK")
             raise SystemExit(1)
 
         print("PASS HTTP GET produced Moonshot TCP ACK response")
+
+        if http_response is None:
+            print("FAIL HTTP response TCP payload not received")
+            raise SystemExit(1)
+
+        print("PASS HTTP response TCP payload received")
+        response_tcp = http_response["tcp"]
+        response_payload = response_tcp["payload"]
+        content_ok = (
+            b"HTTP/1.1 200 OK" in response_payload
+            and b"host=moonshot" in response_payload
+            and b"path=/" in response_payload
+        )
+        if content_ok:
+            print("PASS HTTP response content matches expected basics")
+        else:
+            print("FAIL HTTP response content did not match expected basics")
+            print(f"  payload={response_payload!r}")
+            raise SystemExit(1)
+
+        response_ack = (response_tcp["seq"] + response_tcp["payload_length"]) & 0xffffffff
+        response_final_ack = build_tcp_frame(
+            args.probe_mac,
+            discovered_mac,
+            args.sender_ip,
+            args.target_ip,
+            args.src_port,
+            args.dst_port,
+            expected_ack,
+            response_ack,
+            TCP_FLAG_ACK,
+        )
+        print(
+            "TX ACK for HTTP response "
+            f"seq=0x{expected_ack:08x} ack=0x{response_ack:08x} "
+            f"payload_len={response_tcp['payload_length']}"
+        )
+        sock.sendto(response_final_ack, qemu_addr)
+        print("PASS final ACK for HTTP response sent")
 
     if arp_reply is None:
         raise SystemExit(1)
