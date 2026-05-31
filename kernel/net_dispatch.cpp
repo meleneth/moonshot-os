@@ -28,6 +28,8 @@ void emit_drop(NetDispatchResult& result) {
             .to = tcp_fsm::TcpConnectionState::Closed,
             .connection_index = static_cast<size_t>(-1),
             .listener_index = static_cast<size_t>(-1),
+            .payload = nullptr,
+            .payload_length = 0,
         }
     );
 }
@@ -59,13 +61,16 @@ void publish_frame(NetDispatchResult& result, size_t frame_index, uint32_t frame
             .to = tcp_fsm::TcpConnectionState::Closed,
             .connection_index = static_cast<size_t>(-1),
             .listener_index = static_cast<size_t>(-1),
+            .payload = nullptr,
+            .payload_length = 0,
         }
     );
 }
 
 void translate_tcp_event(
     NetDispatchResult& result,
-    const tcp_endpoint::TcpEventIntent& event
+    const tcp_endpoint::TcpEventIntent& event,
+    const tcp_fsm::TcpSegmentView& tcp
 ) {
     NetActionKind kind = NetActionKind::Drop;
     if (event.kind == tcp_fsm::TcpActionKind::PublishAccepted) {
@@ -89,6 +94,8 @@ void translate_tcp_event(
             .to = event.to,
             .connection_index = event.connection_index,
             .listener_index = static_cast<size_t>(-1),
+            .payload = event.kind == tcp_fsm::TcpActionKind::PublishReadable ? tcp.payload : nullptr,
+            .payload_length = event.kind == tcp_fsm::TcpActionKind::PublishReadable ? tcp.payload_length : 0,
         }
     );
 }
@@ -113,6 +120,8 @@ void emit_udp_event(
             .to = tcp_fsm::TcpConnectionState::Closed,
             .connection_index = static_cast<size_t>(-1),
             .listener_index = event.listener_index,
+            .payload = nullptr,
+            .payload_length = 0,
         }
     );
 }
@@ -260,7 +269,7 @@ void dispatch_tcp(
         emit_tcp_outbound(result, stack, endpoint_result.outbound[i]);
     }
     for (size_t i = 0; i < endpoint_result.event_count; ++i) {
-        translate_tcp_event(result, endpoint_result.events[i]);
+        translate_tcp_event(result, endpoint_result.events[i], tcp.view);
     }
 }
 

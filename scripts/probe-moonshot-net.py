@@ -98,19 +98,22 @@ def build_arp_request(src_mac, sender_ip, target_ip):
     return ethernet_frame(b"\xff" * 6, src_mac, ETHERTYPE_ARP, payload)
 
 
-def build_tcp_syn(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq):
+HTTP_GET_PAYLOAD = b"GET / HTTP/1.1\r\nHost: moonshot\r\nConnection: close\r\n\r\n"
+
+
+def build_tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, flags, payload=b""):
     tcp_without_checksum = struct.pack(
         "!HHIIBBHHH",
         src_port,
         dst_port,
         seq,
-        0,
+        ack,
         5 << 4,
-        TCP_FLAG_SYN,
+        flags,
         4096,
         0,
         0,
-    )
+    ) + payload
     pseudo_header = src_ip + dst_ip + struct.pack("!BBH", 0, IPV4_PROTOCOL_TCP, len(tcp_without_checksum))
     tcp_checksum = ones_complement_checksum(pseudo_header + tcp_without_checksum)
     tcp_header = tcp_without_checksum[:16] + struct.pack("!H", tcp_checksum) + tcp_without_checksum[18:]
@@ -132,6 +135,10 @@ def build_tcp_syn(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq):
     ipv4_checksum = ones_complement_checksum(ipv4_without_checksum)
     ipv4_header = ipv4_without_checksum[:10] + struct.pack("!H", ipv4_checksum) + ipv4_without_checksum[12:]
     return ethernet_frame(dst_mac, src_mac, ETHERTYPE_IPV4, ipv4_header + tcp_header)
+
+
+def build_tcp_syn(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq):
+    return build_tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, 0, TCP_FLAG_SYN)
 
 
 def parse_ethernet(frame):
@@ -198,6 +205,7 @@ def parse_tcp_segment(ipv4, src_ip, dst_ip):
         "flags": payload[13],
         "checksum": struct.unpack("!H", payload[16:18])[0],
         "checksum_ok": ones_complement_checksum(pseudo_header + segment) == 0,
+        "payload_length": len(payload) - data_offset,
     }
 
 
@@ -257,7 +265,8 @@ def describe_frame(frame):
             print(
                 f"  TCP {tcp['src_port']} -> {tcp['dst_port']} flags={flags_text(tcp['flags'])} "
                 f"seq=0x{tcp['seq']:08x} ack=0x{tcp['ack']:08x} "
-                f"checksum=0x{tcp['checksum']:04x} checksum_ok={tcp['checksum_ok']}"
+                f"payload_len={tcp['payload_length']} checksum=0x{tcp['checksum']:04x} "
+                f"checksum_ok={tcp['checksum_ok']}"
             )
             return {"kind": "tcp", "eth": eth, "ipv4": ipv4, "tcp": tcp}
         return {"kind": "ipv4", "eth": eth, "ipv4": ipv4}
@@ -369,6 +378,75 @@ def main():
             raise SystemExit(1)
 
         print("PASS TCP SYN produced valid SYN-ACK")
+
+        moonshot_seq_next = syn_ack["tcp"]["seq"] + 1
+        probe_seq_next = args.seq + 1
+        final_ack = build_tcp_frame(
+            args.probe_mac,
+            discovered_mac,
+            args.sender_ip,
+            args.target_ip,
+            args.src_port,
+            args.dst_port,
+            probe_seq_next,
+            moonshot_seq_next,
+            TCP_FLAG_ACK,
+        )
+        print(
+            "TX final ACK "
+            f"seq=0x{probe_seq_next:08x} ack=0x{moonshot_seq_next:08x}"
+        )
+        sock.sendto(final_ack, qemu_addr)
+        print("PASS final ACK sent")
+        decoded = receive_until(sock, time.monotonic() + min(args.timeout, 0.25))
+        if decoded:
+            print("Observed frame(s) after final ACK")
+
+        http_segment = build_tcp_frame(
+            args.probe_mac,
+            discovered_mac,
+            args.sender_ip,
+            args.target_ip,
+            args.src_port,
+            args.dst_port,
+            probe_seq_next,
+            moonshot_seq_next,
+            TCP_FLAG_PSH | TCP_FLAG_ACK,
+            HTTP_GET_PAYLOAD,
+        )
+        print(
+            "TX HTTP GET segment "
+            f"seq=0x{probe_seq_next:08x} ack=0x{moonshot_seq_next:08x} "
+            f"payload_len={len(HTTP_GET_PAYLOAD)}"
+        )
+        sock.sendto(http_segment, qemu_addr)
+        print("PASS HTTP GET segment sent")
+        decoded = receive_until(sock, time.monotonic() + args.timeout)
+
+        expected_ack = probe_seq_next + len(HTTP_GET_PAYLOAD)
+        tcp_ack = None
+        for frame in decoded:
+            ipv4 = frame.get("ipv4")
+            tcp = frame.get("tcp")
+            if (
+                frame.get("kind") == "tcp"
+                and ipv4["src"] == args.target_ip
+                and ipv4["dst"] == args.sender_ip
+                and ipv4["checksum_ok"]
+                and tcp["src_port"] == args.dst_port
+                and tcp["dst_port"] == args.src_port
+                and (tcp["flags"] & TCP_FLAG_ACK) == TCP_FLAG_ACK
+                and tcp["checksum_ok"]
+                and tcp["ack"] == expected_ack
+            ):
+                tcp_ack = frame
+                break
+
+        if tcp_ack is None:
+            print("FAIL HTTP GET did not produce expected Moonshot TCP ACK")
+            raise SystemExit(1)
+
+        print("PASS HTTP GET produced Moonshot TCP ACK response")
 
     if arp_reply is None:
         raise SystemExit(1)

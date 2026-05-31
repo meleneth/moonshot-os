@@ -126,40 +126,46 @@ size_t first_transmit_action(const net_dispatch::NetDispatchResult& result) {
     return static_cast<size_t>(-1);
 }
 
-std::array<uint8_t, 64> inbound_tcp_syn_frame(
+std::array<uint8_t, 128> inbound_tcp_frame(
     ethernet::EthernetMac remote_mac,
     ethernet::EthernetMac local_mac,
     ipv4_route::Ipv4Address remote_ip,
-    ipv4_route::Ipv4Address local_ip
+    ipv4_route::Ipv4Address local_ip,
+    tcp_fsm::TcpSeq seq,
+    tcp_fsm::TcpSeq ack,
+    tcp_fsm::TcpFlags flags,
+    const uint8_t* payload,
+    uint64_t payload_length
 ) {
-    std::array<uint8_t, 64> frame{};
-    uint8_t tcp_bytes[tcp_segment::TCP_MIN_HEADER_SIZE]{};
-    const tcp_segment::BuildRequest syn{
+    std::array<uint8_t, 128> frame{};
+    const tcp_segment::BuildRequest request{
         .src_port = 49152,
         .dst_port = 80,
-        .seq = tcp_fsm::TcpSeq{.value = 100},
-        .ack = tcp_fsm::TcpSeq{.value = 0},
-        .flags = tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false},
+        .seq = seq,
+        .ack = ack,
+        .flags = flags,
         .window = 4096,
         .checksum = 0,
         .urgent_pointer = 0,
         .options = nullptr,
         .options_length = 0,
-        .payload = nullptr,
-        .payload_length = 0,
+        .payload = payload,
+        .payload_length = payload_length,
     };
-    const tcp_segment::BuildOutput tcp = tcp_segment::build_segment(syn, tcp_bytes, sizeof(tcp_bytes));
+    uint8_t tcp_storage[64]{};
+    const tcp_segment::BuildOutput tcp = tcp_segment::build_segment(request, tcp_storage, sizeof(tcp_storage));
     REQUIRE(tcp.result == tcp_segment::BuildResult::Ok);
 
-    uint8_t ipv4[ipv4_route::IPV4_MIN_HEADER_SIZE + tcp_segment::TCP_MIN_HEADER_SIZE]{};
+    uint8_t ipv4[96]{};
+    const uint64_t ipv4_size = ipv4_route::IPV4_MIN_HEADER_SIZE + tcp.size;
     ipv4[0] = 0x45;
-    write_be16(ipv4 + 2, sizeof(ipv4));
+    write_be16(ipv4 + 2, static_cast<uint16_t>(ipv4_size));
     ipv4[8] = 64;
     ipv4[9] = ipv4_route::IPV4_PROTOCOL_TCP;
     write_be32(ipv4 + 12, remote_ip.value);
     write_be32(ipv4 + 16, local_ip.value);
     for (size_t i = 0; i < tcp.size; ++i) {
-        ipv4[ipv4_route::IPV4_MIN_HEADER_SIZE + i] = tcp_bytes[i];
+        ipv4[ipv4_route::IPV4_MIN_HEADER_SIZE + i] = tcp_storage[i];
     }
 
     const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
@@ -167,12 +173,31 @@ std::array<uint8_t, 64> inbound_tcp_syn_frame(
         remote_mac,
         ethernet::ETHERTYPE_IPV4,
         ipv4,
-        sizeof(ipv4),
+        ipv4_size,
         frame.data(),
         frame.size()
     );
     REQUIRE(built.result == ethernet::BuildResult::Ok);
     return frame;
+}
+
+std::array<uint8_t, 128> inbound_tcp_syn_frame(
+    ethernet::EthernetMac remote_mac,
+    ethernet::EthernetMac local_mac,
+    ipv4_route::Ipv4Address remote_ip,
+    ipv4_route::Ipv4Address local_ip
+) {
+    return inbound_tcp_frame(
+        remote_mac,
+        local_mac,
+        remote_ip,
+        local_ip,
+        tcp_fsm::TcpSeq{.value = 100},
+        tcp_fsm::TcpSeq{.value = 0},
+        tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false},
+        nullptr,
+        0
+    );
 }
 
 std::array<uint8_t, 280> dhcp_reply_packet(
@@ -1988,7 +2013,7 @@ TEST_CASE("Net dispatch TCP SYN with missing ARP returns ARP request frame") {
     const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
     const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
     net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
-    const std::array<uint8_t, 64> frame = inbound_tcp_syn_frame(remote_mac, local_mac, remote_ip, local_ip);
+    const std::array<uint8_t, 128> frame = inbound_tcp_syn_frame(remote_mac, local_mac, remote_ip, local_ip);
 
     const net_dispatch::NetDispatchResult result =
         net_dispatch::net_receive_ethernet_frame(stack, frame.data(), frame.size());
@@ -2024,7 +2049,7 @@ TEST_CASE("Net dispatch TCP SYN with resolved ARP returns IPv4 TCP SYN-ACK frame
         .state = arp::ArpCacheEntryState::Resolved,
         .age_ticks = 0,
     };
-    const std::array<uint8_t, 64> frame = inbound_tcp_syn_frame(remote_mac, local_mac, remote_ip, local_ip);
+    const std::array<uint8_t, 128> frame = inbound_tcp_syn_frame(remote_mac, local_mac, remote_ip, local_ip);
 
     const net_dispatch::NetDispatchResult result =
         net_dispatch::net_receive_ethernet_frame(stack, frame.data(), frame.size());
@@ -2049,4 +2074,89 @@ TEST_CASE("Net dispatch TCP SYN with resolved ARP returns IPv4 TCP SYN-ACK frame
     CHECK(tcp.view.flags.ack);
     CHECK(tcp.view.seq.value == 0x1000);
     CHECK(tcp.view.ack.value == 101);
+}
+
+TEST_CASE("Net dispatch final ACK establishes connection and payload emits readable plus TCP ACK") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    stack.arp_cache.entries[0] = arp::ArpCacheEntry{
+        .ip = remote_ip,
+        .mac = remote_mac,
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+
+    const std::array<uint8_t, 128> syn = inbound_tcp_syn_frame(remote_mac, local_mac, remote_ip, local_ip);
+    REQUIRE(net_dispatch::net_receive_ethernet_frame(stack, syn.data(), syn.size()).action_count >= 1);
+
+    const std::array<uint8_t, 128> final_ack = inbound_tcp_frame(
+        remote_mac,
+        local_mac,
+        remote_ip,
+        local_ip,
+        tcp_fsm::TcpSeq{.value = 101},
+        tcp_fsm::TcpSeq{.value = 0x1001},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false},
+        nullptr,
+        0
+    );
+    const net_dispatch::NetDispatchResult ack_result =
+        net_dispatch::net_receive_ethernet_frame(stack, final_ack.data(), final_ack.size());
+
+    CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::Established);
+    bool observed_established = false;
+    bool observed_accepted = false;
+    for (size_t i = 0; i < ack_result.action_count; ++i) {
+        observed_accepted = observed_accepted || ack_result.actions[i].kind == net_dispatch::NetActionKind::PublishTcpAccepted;
+        observed_established = observed_established ||
+            (ack_result.actions[i].kind == net_dispatch::NetActionKind::ObserveTransition &&
+             ack_result.actions[i].to == tcp_fsm::TcpConnectionState::Established);
+    }
+    CHECK(observed_accepted);
+    CHECK(observed_established);
+
+    const uint8_t payload[] = {'G', 'E', 'T', ' ', '/', ' ', 'H', 'T', 'T', 'P'};
+    const std::array<uint8_t, 128> data = inbound_tcp_frame(
+        remote_mac,
+        local_mac,
+        remote_ip,
+        local_ip,
+        tcp_fsm::TcpSeq{.value = 101},
+        tcp_fsm::TcpSeq{.value = 0x1001},
+        tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = true, .ack = true, .urg = false},
+        payload,
+        sizeof(payload)
+    );
+    const net_dispatch::NetDispatchResult data_result =
+        net_dispatch::net_receive_ethernet_frame(stack, data.data(), data.size());
+
+    bool observed_readable = false;
+    for (size_t i = 0; i < data_result.action_count; ++i) {
+        if (data_result.actions[i].kind == net_dispatch::NetActionKind::PublishTcpReadable) {
+            observed_readable = true;
+            CHECK(data_result.actions[i].payload != nullptr);
+            CHECK(data_result.actions[i].payload_length == sizeof(payload));
+        }
+    }
+    CHECK(observed_readable);
+
+    const size_t action = first_transmit_action(data_result);
+    REQUIRE(action != static_cast<size_t>(-1));
+    const net_dispatch::NetAction& tx = data_result.actions[action];
+    ethernet::EthernetFrameView response_frame{};
+    REQUIRE(ethernet::parse_ethernet_frame(
+                data_result.frames[tx.frame_index].bytes,
+                tx.frame_size,
+                &response_frame
+            ) == ethernet::ParseResult::Ok);
+    ipv4_route::Ipv4PacketView ipv4{};
+    REQUIRE(ipv4_route::parse_packet(response_frame.payload, response_frame.payload_length, &ipv4) ==
+            ipv4_route::ParseResult::Ok);
+    tcp_segment::ParsedSegment tcp{};
+    REQUIRE(tcp_segment::parse_segment(ipv4.payload, ipv4.payload_length, &tcp) == tcp_segment::ParseResult::Ok);
+    CHECK(tcp.view.flags.ack);
+    CHECK(tcp.view.ack.value == 101 + sizeof(payload));
 }

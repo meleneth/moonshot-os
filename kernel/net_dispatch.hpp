@@ -43,6 +43,8 @@ struct NetAction {
     tcp_fsm::TcpConnectionState to;
     size_t connection_index;
     size_t listener_index;
+    const uint8_t* payload;
+    uint64_t payload_length;
 };
 
 struct NetFrame {

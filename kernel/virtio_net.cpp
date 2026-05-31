@@ -55,6 +55,7 @@ constexpr uint64_t PAGE_SIZE = 4096;
 constexpr ipv4_route::Ipv4Address MOONSHOT_IPV4_ADDRESS = ipv4_route::ipv4_addr(10, 0, 2, 15);
 constexpr uint16_t MOONSHOT_TCP_LISTEN_PORT = 80;
 constexpr uint64_t ETH_FRAME_LOG_BUFFER_SIZE = 1536;
+constexpr uint64_t TCP_HTTP_REQUEST_LINE_BUFFER_SIZE = 256;
 constexpr uint8_t FALLBACK_MAC_BYTES[6] = {0x02, 0x4d, 0x53, 0x00, 0x00, 0x01};
 
 struct [[gnu::packed]] VirtqDesc {
@@ -348,12 +349,161 @@ void log_eth_summary(const uint8_t* frame, uint32_t len) {
     serial::write("\n");
 }
 
-void transmit_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
+bool bytes_match(const uint8_t* bytes, uint64_t size, const char* text) {
+    uint64_t i = 0;
+    while (text[i] != '\0') {
+        if (i >= size || bytes[i] != static_cast<uint8_t>(text[i])) {
+            return false;
+        }
+        ++i;
+    }
+    return true;
+}
+
+uint64_t find_byte(const uint8_t* bytes, uint64_t begin, uint64_t end, uint8_t needle) {
+    for (uint64_t i = begin; i < end; ++i) {
+        if (bytes[i] == needle) {
+            return i;
+        }
+    }
+    return end;
+}
+
+uint64_t cstr_len_local(const char* text) {
+    uint64_t size = 0;
+    while (text[size] != '\0') {
+        ++size;
+    }
+    return size;
+}
+
+bool append_bytes(uint8_t* dest, uint64_t capacity, uint64_t* size, const uint8_t* src, uint64_t src_size) {
+    if (size == nullptr || src == nullptr) {
+        return false;
+    }
+    if (*size > capacity || src_size > capacity - *size) {
+        return false;
+    }
+    for (uint64_t i = 0; i < src_size; ++i) {
+        dest[*size + i] = src[i];
+    }
+    *size += src_size;
+    return true;
+}
+
+bool append_cstr(uint8_t* dest, uint64_t capacity, uint64_t* size, const char* text) {
+    return append_bytes(dest, capacity, size, reinterpret_cast<const uint8_t*>(text), cstr_len_local(text));
+}
+
+bool build_http_request_line_from_tcp_payload(
+    const uint8_t* payload,
+    uint64_t payload_length,
+    uint8_t* output,
+    uint64_t output_capacity,
+    uint64_t* output_size
+) {
+    if (payload == nullptr || output == nullptr || output_size == nullptr) {
+        return false;
+    }
+
+    const uint64_t line_end_cr = find_byte(payload, 0, payload_length, '\r');
+    const uint64_t line_end_lf = find_byte(payload, 0, payload_length, '\n');
+    const uint64_t line_end = line_end_cr < line_end_lf ? line_end_cr : line_end_lf;
+    if (line_end == 0 || line_end >= payload_length) {
+        return false;
+    }
+
+    const uint64_t method_end = find_byte(payload, 0, line_end, ' ');
+    if (method_end == line_end || !bytes_match(payload, method_end, "GET")) {
+        return false;
+    }
+    const uint64_t target_begin = method_end + 1;
+    const uint64_t target_end = find_byte(payload, target_begin, line_end, ' ');
+    if (target_begin >= target_end) {
+        return false;
+    }
+
+    uint64_t size = 0;
+    if (!append_cstr(output, output_capacity, &size, "GET ")) {
+        return false;
+    }
+
+    const uint8_t* target = payload + target_begin;
+    const uint64_t target_size = target_end - target_begin;
+    if (bytes_match(target, target_size, "http://")) {
+        if (!append_bytes(output, output_capacity, &size, target, target_size)) {
+            return false;
+        }
+    } else if (target[0] == '/') {
+        if (!append_cstr(output, output_capacity, &size, "http://moonshot")) {
+            return false;
+        }
+        if (!append_bytes(output, output_capacity, &size, target, target_size)) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    *output_size = size;
+    return true;
+}
+
+void handle_tcp_readable_action(const net_dispatch::NetAction& action) {
+    serial::write("virtio-net TCP readable event conn ");
+    serial::write_hex(action.connection_index);
+    serial::write(" payload_len ");
+    serial::write_hex(action.payload_length);
+    serial::write("\n");
+
+    uint8_t request_line[TCP_HTTP_REQUEST_LINE_BUFFER_SIZE]{};
+    uint64_t request_line_size = 0;
+    if (!build_http_request_line_from_tcp_payload(
+            action.payload,
+            action.payload_length,
+            request_line,
+            sizeof(request_line),
+            &request_line_size
+        )) {
+        serial::write("virtio-net TCP HTTP bridge could not extract request line\n");
+        return;
+    }
+
+    serial::write("virtio-net TCP HTTP bridge request line: ");
+    serial::write(reinterpret_cast<const char*>(request_line), static_cast<size_t>(request_line_size));
+    serial::write("\n");
+    const bool submitted = http::submit_request_line(
+        request_line,
+        request_line_size,
+        http::HttpIngressSource::Network
+    );
+    serial::write("virtio-net TCP HTTP bridge submit ");
+    serial::write(submitted ? "accepted\n" : "rejected\n");
+}
+
+void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
     for (size_t i = 0; i < result.action_count; ++i) {
         const net_dispatch::NetAction& action = result.actions[i];
         if (action.kind == net_dispatch::NetActionKind::TransmitFrame &&
             action.frame_index < result.frame_count) {
             send_ethernet_frame(result.frames[action.frame_index].bytes, action.frame_size);
+        } else if (action.kind == net_dispatch::NetActionKind::PublishTcpAccepted) {
+            serial::write("virtio-net TCP endpoint accepted connection ");
+            serial::write_hex(action.connection_index);
+            serial::write("\n");
+        } else if (action.kind == net_dispatch::NetActionKind::PublishTcpReadable) {
+            handle_tcp_readable_action(action);
+        } else if (action.kind == net_dispatch::NetActionKind::ObserveTransition) {
+            serial::write("virtio-net TCP transition conn ");
+            serial::write_hex(action.connection_index);
+            serial::write(" from ");
+            serial::write_hex(static_cast<uint64_t>(action.from));
+            serial::write(" to ");
+            serial::write_hex(static_cast<uint64_t>(action.to));
+            if (action.to == tcp_fsm::TcpConnectionState::Established) {
+                serial::write(" established");
+            }
+            serial::write("\n");
         }
     }
 }
@@ -378,14 +528,14 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
     if (ethertype == ethernet::ETHERTYPE_ARP) {
         const net_dispatch::NetDispatchResult result =
             net_dispatch::net_receive_ethernet_frame(net_stack, frame, len);
-        transmit_net_dispatch_result(result);
+        handle_net_dispatch_result(result);
         return;
     }
 
     if (ethertype == ethernet::ETHERTYPE_IPV4) {
         const net_dispatch::NetDispatchResult result =
             net_dispatch::net_receive_ethernet_frame(net_stack, frame, len);
-        transmit_net_dispatch_result(result);
+        handle_net_dispatch_result(result);
         return;
     }
 
