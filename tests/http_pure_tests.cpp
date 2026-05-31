@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "arp.hpp"
 #include "delay_service.hpp"
+#include "ethernet.hpp"
 #include "http_ingress.hpp"
 #include "http_lifecycle.hpp"
 #include "http_parse.hpp"
@@ -46,6 +48,10 @@ tcp_fsm::TcpConnection tcp_connection(tcp_fsm::TcpConnectionState state) {
         .remote_seq_next = tcp_fsm::TcpSeq{.value = 0},
         .trace_id = 7,
     };
+}
+
+ethernet::EthernetMac mac(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e, uint8_t f) {
+    return ethernet::EthernetMac{{a, b, c, d, e, f}};
 }
 
 ipv4_route::Ipv4PacketView tcp_endpoint_packet(ipv4_route::Ipv4Address src, ipv4_route::Ipv4Address dst) {
@@ -883,4 +889,342 @@ TEST_CASE("IPv4 parser validates version header and total length") {
 
     CHECK(ipv4_route::parse_packet(nullptr, sizeof(truncated), &view) == ipv4_route::ParseResult::NullInput);
     CHECK(ipv4_route::parse_packet(truncated, sizeof(truncated), nullptr) == ipv4_route::ParseResult::NullOutput);
+}
+
+TEST_CASE("Ethernet parser accepts valid IPv4 frame") {
+    const uint8_t bytes[] = {
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25,
+        0x08, 0x00,
+        0xde, 0xad,
+    };
+    ethernet::EthernetFrameView frame{};
+
+    REQUIRE(ethernet::parse_ethernet_frame(bytes, sizeof(bytes), &frame) == ethernet::ParseResult::Ok);
+    CHECK(ethernet::mac_eq(frame.dst, mac(0x10, 0x11, 0x12, 0x13, 0x14, 0x15)));
+    CHECK(ethernet::mac_eq(frame.src, mac(0x20, 0x21, 0x22, 0x23, 0x24, 0x25)));
+    CHECK(frame.ethertype == ethernet::ETHERTYPE_IPV4);
+    REQUIRE(frame.payload_length == 2);
+    CHECK(frame.payload == bytes + ethernet::ETHERNET_HEADER_SIZE);
+    CHECK(frame.payload[0] == 0xde);
+    CHECK(frame.payload[1] == 0xad);
+}
+
+TEST_CASE("Ethernet builder creates expected header and payload") {
+    const uint8_t payload[] = {0xaa, 0xbb, 0xcc};
+    uint8_t bytes[32]{};
+
+    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
+        mac(1, 2, 3, 4, 5, 6),
+        mac(7, 8, 9, 10, 11, 12),
+        ethernet::ETHERTYPE_ARP,
+        payload,
+        sizeof(payload),
+        bytes,
+        sizeof(bytes)
+    );
+
+    REQUIRE(built.result == ethernet::BuildResult::Ok);
+    REQUIRE(built.size == ethernet::ETHERNET_HEADER_SIZE + sizeof(payload));
+    CHECK(bytes[0] == 1);
+    CHECK(bytes[5] == 6);
+    CHECK(bytes[6] == 7);
+    CHECK(bytes[11] == 12);
+    CHECK(bytes[12] == 0x08);
+    CHECK(bytes[13] == 0x06);
+    CHECK(bytes[14] == 0xaa);
+    CHECK(bytes[16] == 0xcc);
+}
+
+TEST_CASE("ARP parser accepts valid IPv4 Ethernet ARP request") {
+    const uint8_t bytes[] = {
+        0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x01,
+        10, 0, 2, 2,
+        0, 0, 0, 0, 0, 0,
+        10, 0, 2, 15,
+    };
+    arp::ArpIpv4Packet packet{};
+
+    REQUIRE(arp::parse_arp_ipv4_packet(bytes, sizeof(bytes), &packet) == arp::ParseResult::Ok);
+    CHECK(packet.hardware_type == arp::ARP_HARDWARE_ETHERNET);
+    CHECK(packet.protocol_type == ethernet::ETHERTYPE_IPV4);
+    CHECK(packet.hardware_length == 6);
+    CHECK(packet.protocol_length == 4);
+    CHECK(packet.opcode == arp::ARP_OPCODE_REQUEST);
+    CHECK(ethernet::mac_eq(packet.sender_mac, mac(0x02, 0, 0, 0, 0, 1)));
+    CHECK(ipv4_route::addr_eq(packet.sender_ip, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+    CHECK(ethernet::mac_eq(packet.target_mac, mac(0, 0, 0, 0, 0, 0)));
+    CHECK(ipv4_route::addr_eq(packet.target_ip, ipv4_route::ipv4_addr(10, 0, 2, 15)));
+}
+
+TEST_CASE("ARP request builder emits expected fields") {
+    uint8_t bytes[arp::ARP_IPV4_PACKET_SIZE]{};
+
+    const arp::BuildOutput built = arp::build_arp_ipv4_request(
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        bytes,
+        sizeof(bytes)
+    );
+
+    REQUIRE(built.result == arp::BuildResult::Ok);
+    REQUIRE(built.size == arp::ARP_IPV4_PACKET_SIZE);
+    arp::ArpIpv4Packet packet{};
+    REQUIRE(arp::parse_arp_ipv4_packet(bytes, built.size, &packet) == arp::ParseResult::Ok);
+    CHECK(packet.opcode == arp::ARP_OPCODE_REQUEST);
+    CHECK(ethernet::mac_eq(packet.sender_mac, mac(0x02, 0x4d, 0x53, 0, 0, 1)));
+    CHECK(ipv4_route::addr_eq(packet.sender_ip, ipv4_route::ipv4_addr(10, 0, 2, 15)));
+    CHECK(ethernet::mac_eq(packet.target_mac, mac(0, 0, 0, 0, 0, 0)));
+    CHECK(ipv4_route::addr_eq(packet.target_ip, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+}
+
+TEST_CASE("ARP reply builder emits expected fields") {
+    uint8_t bytes[arp::ARP_IPV4_PACKET_SIZE]{};
+
+    const arp::BuildOutput built = arp::build_arp_ipv4_reply(
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
+        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        bytes,
+        sizeof(bytes)
+    );
+
+    REQUIRE(built.result == arp::BuildResult::Ok);
+    arp::ArpIpv4Packet packet{};
+    REQUIRE(arp::parse_arp_ipv4_packet(bytes, built.size, &packet) == arp::ParseResult::Ok);
+    CHECK(packet.opcode == arp::ARP_OPCODE_REPLY);
+    CHECK(ethernet::mac_eq(packet.sender_mac, mac(0x02, 0x4d, 0x53, 0, 0, 1)));
+    CHECK(ipv4_route::addr_eq(packet.sender_ip, ipv4_route::ipv4_addr(10, 0, 2, 15)));
+    CHECK(ethernet::mac_eq(packet.target_mac, mac(0x52, 0x54, 0, 0x12, 0x34, 0x56)));
+    CHECK(ipv4_route::addr_eq(packet.target_ip, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+}
+
+TEST_CASE("ARP cache learns sender from request") {
+    arp::ArpCache cache{};
+    const arp::ArpIpv4Packet request{
+        .hardware_type = arp::ARP_HARDWARE_ETHERNET,
+        .protocol_type = ethernet::ETHERTYPE_IPV4,
+        .hardware_length = 6,
+        .protocol_length = 4,
+        .opcode = arp::ARP_OPCODE_REQUEST,
+        .sender_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
+        .sender_ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .target_mac = mac(0, 0, 0, 0, 0, 0),
+        .target_ip = ipv4_route::ipv4_addr(10, 0, 2, 99),
+    };
+
+    const arp::ArpReceiveResult received = arp::arp_cache_receive_packet(
+        cache,
+        request,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+
+    CHECK(received.kind == arp::ArpReceiveKind::NoReply);
+    CHECK(cache.entries[0].state == arp::ArpCacheEntryState::Resolved);
+    CHECK(ipv4_route::addr_eq(cache.entries[0].ip, request.sender_ip));
+    CHECK(ethernet::mac_eq(cache.entries[0].mac, request.sender_mac));
+}
+
+TEST_CASE("ARP cache learns sender from reply") {
+    arp::ArpCache cache{};
+    const arp::ArpIpv4Packet reply{
+        .hardware_type = arp::ARP_HARDWARE_ETHERNET,
+        .protocol_type = ethernet::ETHERTYPE_IPV4,
+        .hardware_length = 6,
+        .protocol_length = 4,
+        .opcode = arp::ARP_OPCODE_REPLY,
+        .sender_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
+        .sender_ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .target_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        .target_ip = ipv4_route::ipv4_addr(10, 0, 2, 15),
+    };
+
+    const arp::ArpReceiveResult received = arp::arp_cache_receive_packet(
+        cache,
+        reply,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+
+    CHECK(received.kind == arp::ArpReceiveKind::NoReply);
+    CHECK(cache.entries[0].state == arp::ArpCacheEntryState::Resolved);
+    CHECK(ipv4_route::addr_eq(cache.entries[0].ip, reply.sender_ip));
+    CHECK(ethernet::mac_eq(cache.entries[0].mac, reply.sender_mac));
+}
+
+TEST_CASE("ARP cache resolve missing emits request and creates pending entry") {
+    arp::ArpCache cache{};
+
+    const arp::ArpResolutionResult result = arp::arp_cache_resolve_ipv4(
+        cache,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2)
+    );
+
+    REQUIRE(result.kind == arp::ArpResolutionKind::ArpRequest);
+    REQUIRE(result.arp_payload_size == arp::ARP_IPV4_PACKET_SIZE);
+    CHECK(cache.entries[0].state == arp::ArpCacheEntryState::Pending);
+    CHECK(ipv4_route::addr_eq(cache.entries[0].ip, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+}
+
+TEST_CASE("ARP cache resolve pending does not repeat request") {
+    arp::ArpCache cache{};
+    const ipv4_route::Ipv4Address target = ipv4_route::ipv4_addr(10, 0, 2, 2);
+
+    REQUIRE(arp::arp_cache_resolve_ipv4(
+                cache,
+                mac(0x02, 0x4d, 0x53, 0, 0, 1),
+                ipv4_route::ipv4_addr(10, 0, 2, 15),
+                target
+            ).kind == arp::ArpResolutionKind::ArpRequest);
+    const arp::ArpResolutionResult pending = arp::arp_cache_resolve_ipv4(
+        cache,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        target
+    );
+
+    CHECK(pending.kind == arp::ArpResolutionKind::Pending);
+    CHECK(pending.arp_payload_size == 0);
+}
+
+TEST_CASE("ARP cache resolve resolved returns MAC") {
+    arp::ArpCache cache{};
+    cache.entries[0] = arp::ArpCacheEntry{
+        .ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+
+    const arp::ArpResolutionResult result = arp::arp_cache_resolve_ipv4(
+        cache,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2)
+    );
+
+    CHECK(result.kind == arp::ArpResolutionKind::Resolved);
+    CHECK(ethernet::mac_eq(result.destination_mac, cache.entries[0].mac));
+    CHECK(result.arp_payload_size == 0);
+}
+
+TEST_CASE("ARP request targeting local IP produces reply intent") {
+    arp::ArpCache cache{};
+    const arp::ArpIpv4Packet request{
+        .hardware_type = arp::ARP_HARDWARE_ETHERNET,
+        .protocol_type = ethernet::ETHERTYPE_IPV4,
+        .hardware_length = 6,
+        .protocol_length = 4,
+        .opcode = arp::ARP_OPCODE_REQUEST,
+        .sender_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
+        .sender_ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .target_mac = mac(0, 0, 0, 0, 0, 0),
+        .target_ip = ipv4_route::ipv4_addr(10, 0, 2, 15),
+    };
+
+    const arp::ArpReceiveResult received = arp::arp_cache_receive_packet(
+        cache,
+        request,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+
+    REQUIRE(received.kind == arp::ArpReceiveKind::Reply);
+    arp::ArpIpv4Packet reply{};
+    REQUIRE(arp::parse_arp_ipv4_packet(received.arp_payload, received.arp_payload_size, &reply) == arp::ParseResult::Ok);
+    CHECK(reply.opcode == arp::ARP_OPCODE_REPLY);
+    CHECK(ethernet::mac_eq(reply.target_mac, request.sender_mac));
+    CHECK(ipv4_route::addr_eq(reply.target_ip, request.sender_ip));
+}
+
+TEST_CASE("ARP request not targeting local IP produces no reply") {
+    arp::ArpCache cache{};
+    const arp::ArpIpv4Packet request{
+        .hardware_type = arp::ARP_HARDWARE_ETHERNET,
+        .protocol_type = ethernet::ETHERTYPE_IPV4,
+        .hardware_length = 6,
+        .protocol_length = 4,
+        .opcode = arp::ARP_OPCODE_REQUEST,
+        .sender_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
+        .sender_ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .target_mac = mac(0, 0, 0, 0, 0, 0),
+        .target_ip = ipv4_route::ipv4_addr(10, 0, 2, 99),
+    };
+
+    const arp::ArpReceiveResult received = arp::arp_cache_receive_packet(
+        cache,
+        request,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15)
+    );
+
+    CHECK(received.kind == arp::ArpReceiveKind::NoReply);
+    CHECK(received.arp_payload_size == 0);
+}
+
+TEST_CASE("Outbound IPv4 with unresolved MAC produces ARP request Ethernet frame") {
+    arp::ArpCache cache{};
+    const uint8_t ipv4_packet[] = {0x45, 0, 0, 0x14};
+    uint8_t frame[64]{};
+
+    const arp::OutboundEthernetOutput out = arp::build_direct_ipv4_ethernet_intent(
+        cache,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        ipv4_packet,
+        sizeof(ipv4_packet),
+        frame,
+        sizeof(frame)
+    );
+
+    REQUIRE(out.result == arp::OutboundEthernetResult::Ok);
+    REQUIRE(out.kind == arp::OutboundEthernetKind::ArpRequestFrame);
+    ethernet::EthernetFrameView parsed{};
+    REQUIRE(ethernet::parse_ethernet_frame(frame, out.size, &parsed) == ethernet::ParseResult::Ok);
+    CHECK(ethernet::mac_eq(parsed.dst, ethernet::ETHERNET_BROADCAST_MAC));
+    CHECK(parsed.ethertype == ethernet::ETHERTYPE_ARP);
+    arp::ArpIpv4Packet packet{};
+    REQUIRE(arp::parse_arp_ipv4_packet(parsed.payload, parsed.payload_length, &packet) == arp::ParseResult::Ok);
+    CHECK(packet.opcode == arp::ARP_OPCODE_REQUEST);
+    CHECK(ipv4_route::addr_eq(packet.target_ip, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+}
+
+TEST_CASE("Outbound IPv4 with resolved MAC produces IPv4 Ethernet frame") {
+    arp::ArpCache cache{};
+    cache.entries[0] = arp::ArpCacheEntry{
+        .ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+    const uint8_t ipv4_packet[] = {0x45, 0, 0, 0x14};
+    uint8_t frame[64]{};
+
+    const arp::OutboundEthernetOutput out = arp::build_direct_ipv4_ethernet_intent(
+        cache,
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        ipv4_packet,
+        sizeof(ipv4_packet),
+        frame,
+        sizeof(frame)
+    );
+
+    REQUIRE(out.result == arp::OutboundEthernetResult::Ok);
+    REQUIRE(out.kind == arp::OutboundEthernetKind::Ipv4Frame);
+    ethernet::EthernetFrameView parsed{};
+    REQUIRE(ethernet::parse_ethernet_frame(frame, out.size, &parsed) == ethernet::ParseResult::Ok);
+    CHECK(ethernet::mac_eq(parsed.dst, cache.entries[0].mac));
+    CHECK(parsed.ethertype == ethernet::ETHERTYPE_IPV4);
+    REQUIRE(parsed.payload_length == sizeof(ipv4_packet));
+    CHECK(parsed.payload[0] == 0x45);
+    CHECK(parsed.payload[3] == 0x14);
 }

@@ -16,6 +16,8 @@ CPMAddPackage(
 
 add_executable(moonshot_http_pure_tests
     tests/http_pure_tests.cpp
+    kernel/arp.cpp
+    kernel/ethernet.cpp
     kernel/http_parse.cpp
     kernel/http_ingress.cpp
     kernel/http_lifecycle.cpp
