@@ -54,6 +54,7 @@ constexpr uint16_t MOONSHOT_METRICS_REQUEST_ETHERTYPE = 0x88b8;
 constexpr uint64_t PAGE_SIZE = 4096;
 constexpr ipv4_route::Ipv4Address MOONSHOT_IPV4_ADDRESS = ipv4_route::ipv4_addr(10, 0, 2, 15);
 constexpr uint16_t MOONSHOT_TCP_LISTEN_PORT = 80;
+constexpr uint64_t TCP_PACKET_LOG_BUFFER_SIZE = 1536;
 
 struct [[gnu::packed]] VirtqDesc {
     uint64_t addr;
@@ -309,6 +310,15 @@ void log_tcp_endpoint_result(const tcp_endpoint::TcpEndpointResult& result) {
         serial::write(" ack ");
         serial::write_hex(intent.ack.value);
         log_tcp_flags(intent.flags);
+        serial::write("\n");
+
+        uint8_t packet[TCP_PACKET_LOG_BUFFER_SIZE]{};
+        const tcp_endpoint::PacketBuildOutput built =
+            tcp_endpoint::build_ipv4_tcp_packet(intent, packet, sizeof(packet));
+        serial::write("tcp ipv4 packet build ");
+        serial::write_hex(static_cast<uint64_t>(built.result));
+        serial::write(" size ");
+        serial::write_hex(built.size);
         serial::write("\n");
     }
 

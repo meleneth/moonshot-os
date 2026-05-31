@@ -579,6 +579,100 @@ TEST_CASE("TCP endpoint full connection table returns no-capacity deterministica
     CHECK(result.event_count == 0);
 }
 
+TEST_CASE("TCP outbound intent builds IPv4 TCP packet with checksums") {
+    uint8_t packet[64]{};
+    const tcp_endpoint::TcpOutboundIntent intent{
+        .local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15),
+        .remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .local_port = 80,
+        .remote_port = 49152,
+        .seq = tcp_fsm::TcpSeq{.value = 0x1000},
+        .ack = tcp_fsm::TcpSeq{.value = 101},
+        .flags = tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = true, .urg = false},
+        .window = 4096,
+        .payload = nullptr,
+        .payload_length = 0,
+    };
+
+    const tcp_endpoint::PacketBuildOutput built =
+        tcp_endpoint::build_ipv4_tcp_packet(intent, packet, sizeof(packet));
+
+    REQUIRE(built.result == tcp_endpoint::PacketBuildResult::Ok);
+    REQUIRE(built.size == 40);
+    CHECK(packet[0] == 0x45);
+    CHECK(packet[2] == 0x00);
+    CHECK(packet[3] == 0x28);
+    CHECK(packet[8] == 64);
+    CHECK(packet[9] == ipv4_route::IPV4_PROTOCOL_TCP);
+    CHECK(packet[10] == 0x62);
+    CHECK(packet[11] == 0xc0);
+    CHECK(packet[20] == 0x00);
+    CHECK(packet[21] == 0x50);
+    CHECK(packet[22] == 0xc0);
+    CHECK(packet[23] == 0x00);
+    CHECK(packet[32] == 0x50);
+    CHECK(packet[33] == 0x12);
+    CHECK(packet[36] == 0xb7);
+    CHECK(packet[37] == 0x0c);
+
+    ipv4_route::Ipv4PacketView ipv4{};
+    REQUIRE(ipv4_route::parse_packet(packet, built.size, &ipv4) == ipv4_route::ParseResult::Ok);
+    CHECK(ipv4.total_length == 40);
+    CHECK(ipv4.payload_length == tcp_segment::TCP_MIN_HEADER_SIZE);
+    CHECK(ipv4_route::addr_eq(ipv4.src, intent.local_ip));
+    CHECK(ipv4_route::addr_eq(ipv4.dst, intent.remote_ip));
+
+    tcp_segment::ParsedSegment tcp{};
+    REQUIRE(tcp_segment::parse_segment(ipv4.payload, ipv4.payload_length, &tcp) == tcp_segment::ParseResult::Ok);
+    CHECK(tcp.view.src_port == intent.local_port);
+    CHECK(tcp.view.dst_port == intent.remote_port);
+    CHECK(tcp.view.seq.value == intent.seq.value);
+    CHECK(tcp.view.ack.value == intent.ack.value);
+    CHECK(tcp.view.flags.syn);
+    CHECK(tcp.view.flags.ack);
+    CHECK(tcp.checksum == 0xb70c);
+}
+
+TEST_CASE("TCP outbound intent builder handles payload and rejects malformed shapes") {
+    const uint8_t payload[] = {'o', 'k'};
+    uint8_t packet[64]{};
+    tcp_endpoint::TcpOutboundIntent intent{
+        .local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15),
+        .remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
+        .local_port = 80,
+        .remote_port = 49152,
+        .seq = tcp_fsm::TcpSeq{.value = 0x1001},
+        .ack = tcp_fsm::TcpSeq{.value = 103},
+        .flags = tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = true, .ack = true, .urg = false},
+        .window = 4096,
+        .payload = payload,
+        .payload_length = sizeof(payload),
+    };
+
+    const tcp_endpoint::PacketBuildOutput built =
+        tcp_endpoint::build_ipv4_tcp_packet(intent, packet, sizeof(packet));
+
+    REQUIRE(built.result == tcp_endpoint::PacketBuildResult::Ok);
+    REQUIRE(built.size == 42);
+    CHECK(packet[2] == 0x00);
+    CHECK(packet[3] == 0x2a);
+    CHECK(packet[10] == 0x62);
+    CHECK(packet[11] == 0xbe);
+    CHECK(packet[33] == 0x18);
+    CHECK(packet[36] == 0x47);
+    CHECK(packet[37] == 0x96);
+    CHECK(packet[40] == 'o');
+    CHECK(packet[41] == 'k');
+
+    CHECK(tcp_endpoint::build_ipv4_tcp_packet(intent, packet, 41).result == tcp_endpoint::PacketBuildResult::BufferTooSmall);
+    intent.payload = nullptr;
+    CHECK(tcp_endpoint::build_ipv4_tcp_packet(intent, packet, sizeof(packet)).result == tcp_endpoint::PacketBuildResult::InvalidPayload);
+    intent.payload = payload;
+    intent.payload_length = 65536;
+    CHECK(tcp_endpoint::build_ipv4_tcp_packet(intent, packet, sizeof(packet)).result == tcp_endpoint::PacketBuildResult::PacketTooLarge);
+    CHECK(tcp_endpoint::build_ipv4_tcp_packet(intent, nullptr, sizeof(packet)).result == tcp_endpoint::PacketBuildResult::NullOutput);
+}
+
 TEST_CASE("TCP segment parser exposes header fields and borrowed payload view") {
     const uint8_t bytes[] = {
         0xc0, 0x00, 0x00, 0x50,

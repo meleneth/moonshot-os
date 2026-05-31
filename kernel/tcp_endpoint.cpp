@@ -5,6 +5,73 @@ namespace tcp_endpoint {
 namespace {
 
 constexpr size_t NO_CONNECTION_INDEX = static_cast<size_t>(-1);
+constexpr uint8_t IPV4_VERSION_IHL = 0x45;
+constexpr uint8_t IPV4_DEFAULT_TTL = 64;
+constexpr uint8_t TCP_HEADER_SIZE = 20;
+constexpr uint16_t IPV4_MAX_TOTAL_LENGTH = 65535;
+
+void write_be16(uint8_t* dest, uint16_t value) {
+    dest[0] = static_cast<uint8_t>(value >> 8);
+    dest[1] = static_cast<uint8_t>(value);
+}
+
+void write_be32(uint8_t* dest, uint32_t value) {
+    dest[0] = static_cast<uint8_t>(value >> 24);
+    dest[1] = static_cast<uint8_t>(value >> 16);
+    dest[2] = static_cast<uint8_t>(value >> 8);
+    dest[3] = static_cast<uint8_t>(value);
+}
+
+uint8_t encode_tcp_flags(tcp_fsm::TcpFlags flags) {
+    uint8_t bits = 0;
+    if (flags.fin) bits |= 0x01;
+    if (flags.syn) bits |= 0x02;
+    if (flags.rst) bits |= 0x04;
+    if (flags.psh) bits |= 0x08;
+    if (flags.ack) bits |= 0x10;
+    if (flags.urg) bits |= 0x20;
+    return bits;
+}
+
+uint32_t fold_checksum_word(uint32_t sum, uint16_t word) {
+    sum += word;
+    return (sum & 0xffffu) + (sum >> 16);
+}
+
+uint32_t checksum_bytes_sum(uint32_t sum, const uint8_t* bytes, uint64_t size) {
+    uint64_t i = 0;
+    while (i + 1 < size) {
+        sum = fold_checksum_word(sum, static_cast<uint16_t>((static_cast<uint16_t>(bytes[i]) << 8) | bytes[i + 1]));
+        i += 2;
+    }
+    if (i < size) {
+        sum = fold_checksum_word(sum, static_cast<uint16_t>(static_cast<uint16_t>(bytes[i]) << 8));
+    }
+    return sum;
+}
+
+uint16_t finish_checksum(uint32_t sum) {
+    while ((sum >> 16) != 0) {
+        sum = (sum & 0xffffu) + (sum >> 16);
+    }
+    return static_cast<uint16_t>(~sum);
+}
+
+uint16_t ipv4_header_checksum(const uint8_t* header) {
+    return finish_checksum(checksum_bytes_sum(0, header, ipv4_route::IPV4_MIN_HEADER_SIZE));
+}
+
+uint16_t tcp_checksum(const TcpOutboundIntent& intent, const uint8_t* tcp_bytes, uint16_t tcp_length) {
+    uint32_t sum = 0;
+    sum = fold_checksum_word(sum, static_cast<uint16_t>(intent.local_ip.value >> 16));
+    sum = fold_checksum_word(sum, static_cast<uint16_t>(intent.local_ip.value));
+    sum = fold_checksum_word(sum, static_cast<uint16_t>(intent.remote_ip.value >> 16));
+    sum = fold_checksum_word(sum, static_cast<uint16_t>(intent.remote_ip.value));
+    sum = fold_checksum_word(sum, ipv4_route::IPV4_PROTOCOL_TCP);
+    sum = fold_checksum_word(sum, tcp_length);
+    sum = checksum_bytes_sum(sum, tcp_bytes, tcp_length);
+    return finish_checksum(sum);
+}
 
 bool tuple_matches(
     const TcpConnectionSlot& slot,
@@ -205,6 +272,63 @@ TcpEndpointResult tcp_endpoint_receive(
     const tcp_fsm::TcpStepResult step = tcp_fsm::tcp_step(endpoint.slots[slot_index].connection, tcp);
     translate_actions(result, endpoint.slots[slot_index], step, slot_index);
     return result;
+}
+
+PacketBuildOutput build_ipv4_tcp_packet(
+    const TcpOutboundIntent& intent,
+    uint8_t* dest,
+    uint64_t capacity
+) {
+    if (dest == nullptr) {
+        return PacketBuildOutput{.result = PacketBuildResult::NullOutput, .size = 0};
+    }
+    if (intent.payload_length != 0 && intent.payload == nullptr) {
+        return PacketBuildOutput{.result = PacketBuildResult::InvalidPayload, .size = 0};
+    }
+    if (intent.payload_length > IPV4_MAX_TOTAL_LENGTH - IPV4_TCP_HEADER_SIZE) {
+        return PacketBuildOutput{.result = PacketBuildResult::PacketTooLarge, .size = 0};
+    }
+
+    const uint16_t tcp_length = static_cast<uint16_t>(TCP_HEADER_SIZE + intent.payload_length);
+    const uint16_t total_length = static_cast<uint16_t>(ipv4_route::IPV4_MIN_HEADER_SIZE + tcp_length);
+    if (capacity < total_length) {
+        return PacketBuildOutput{.result = PacketBuildResult::BufferTooSmall, .size = total_length};
+    }
+
+    for (uint64_t i = 0; i < total_length; ++i) {
+        dest[i] = 0;
+    }
+
+    dest[0] = IPV4_VERSION_IHL;
+    dest[1] = 0;
+    write_be16(dest + 2, total_length);
+    write_be16(dest + 4, 0);
+    write_be16(dest + 6, 0);
+    dest[8] = IPV4_DEFAULT_TTL;
+    dest[9] = ipv4_route::IPV4_PROTOCOL_TCP;
+    write_be16(dest + 10, 0);
+    write_be32(dest + 12, intent.local_ip.value);
+    write_be32(dest + 16, intent.remote_ip.value);
+    write_be16(dest + 10, ipv4_header_checksum(dest));
+
+    uint8_t* tcp = dest + ipv4_route::IPV4_MIN_HEADER_SIZE;
+    write_be16(tcp, intent.local_port);
+    write_be16(tcp + 2, intent.remote_port);
+    write_be32(tcp + 4, intent.seq.value);
+    write_be32(tcp + 8, intent.ack.value);
+    tcp[12] = static_cast<uint8_t>((TCP_HEADER_SIZE / 4) << 4);
+    tcp[13] = encode_tcp_flags(intent.flags);
+    write_be16(tcp + 14, intent.window);
+    write_be16(tcp + 16, 0);
+    write_be16(tcp + 18, 0);
+
+    for (uint64_t i = 0; i < intent.payload_length; ++i) {
+        tcp[TCP_HEADER_SIZE + i] = intent.payload[i];
+    }
+
+    write_be16(tcp + 16, tcp_checksum(intent, tcp, tcp_length));
+
+    return PacketBuildOutput{.result = PacketBuildResult::Ok, .size = total_length};
 }
 
 } // namespace tcp_endpoint

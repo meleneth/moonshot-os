@@ -12,6 +12,7 @@ constexpr size_t MAX_TCP_CONNECTIONS = 4;
 constexpr size_t MAX_TCP_OUTBOUND_INTENTS = tcp_fsm::MAX_TCP_ACTIONS;
 constexpr size_t MAX_TCP_EVENT_INTENTS = tcp_fsm::MAX_TCP_ACTIONS;
 constexpr uint16_t DEFAULT_TCP_WINDOW = 4096;
+constexpr uint8_t IPV4_TCP_HEADER_SIZE = ipv4_route::IPV4_MIN_HEADER_SIZE + 20;
 
 enum class ReceiveResultKind {
     Delivered,
@@ -48,6 +49,19 @@ struct TcpEndpointResult {
     size_t connection_index;
 };
 
+enum class PacketBuildResult {
+    Ok,
+    NullOutput,
+    BufferTooSmall,
+    InvalidPayload,
+    PacketTooLarge,
+};
+
+struct PacketBuildOutput {
+    PacketBuildResult result;
+    uint64_t size;
+};
+
 struct TcpConnectionSlot {
     bool in_use;
     ipv4_route::Ipv4Address local_ip;
@@ -67,6 +81,12 @@ TcpEndpointResult tcp_endpoint_receive(
     TcpEndpoint& endpoint,
     const ipv4_route::Ipv4PacketView& packet,
     const tcp_fsm::TcpSegmentView& tcp
+);
+
+PacketBuildOutput build_ipv4_tcp_packet(
+    const TcpOutboundIntent& intent,
+    uint8_t* dest,
+    uint64_t capacity
 );
 
 } // namespace tcp_endpoint
