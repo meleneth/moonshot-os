@@ -739,30 +739,37 @@ TEST_CASE("TCP FIN in Established enters CloseWait and publishes closed-by-peer"
     CHECK(result.actions[2].kind == tcp_fsm::TcpActionKind::ObserveTransition);
 }
 
-TEST_CASE("TCP local close after response reaches Closed through teardown states") {
+TEST_CASE("TCP local close after response waits in teardown until TX completion") {
     tcp_fsm::TcpConnection established = tcp_connection(tcp_fsm::TcpConnectionState::Established);
     tcp_fsm::TcpStepResult active_close = tcp_fsm::tcp_close_after_send(established);
 
-    CHECK(established.state == tcp_fsm::TcpConnectionState::Closed);
-    REQUIRE(active_close.action_count == 3);
+    CHECK(established.state == tcp_fsm::TcpConnectionState::TimeWait);
+    REQUIRE(active_close.action_count == 1);
     CHECK(active_close.actions[0].kind == tcp_fsm::TcpActionKind::ObserveTransition);
     CHECK(active_close.actions[0].from == tcp_fsm::TcpConnectionState::Established);
     CHECK(active_close.actions[0].to == tcp_fsm::TcpConnectionState::TimeWait);
-    CHECK(active_close.actions[1].kind == tcp_fsm::TcpActionKind::ObserveTransition);
-    CHECK(active_close.actions[1].from == tcp_fsm::TcpConnectionState::TimeWait);
-    CHECK(active_close.actions[1].to == tcp_fsm::TcpConnectionState::Closed);
-    CHECK(active_close.actions[2].kind == tcp_fsm::TcpActionKind::CloseConnection);
+
+    tcp_fsm::TcpStepResult active_complete = tcp_fsm::tcp_complete_close_after_tx(established);
+    CHECK(established.state == tcp_fsm::TcpConnectionState::Closed);
+    REQUIRE(active_complete.action_count == 2);
+    CHECK(active_complete.actions[0].from == tcp_fsm::TcpConnectionState::TimeWait);
+    CHECK(active_complete.actions[0].to == tcp_fsm::TcpConnectionState::Closed);
+    CHECK(active_complete.actions[1].kind == tcp_fsm::TcpActionKind::CloseConnection);
 
     tcp_fsm::TcpConnection close_wait = tcp_connection(tcp_fsm::TcpConnectionState::CloseWait);
     tcp_fsm::TcpStepResult passive_close = tcp_fsm::tcp_close_after_send(close_wait);
 
-    CHECK(close_wait.state == tcp_fsm::TcpConnectionState::Closed);
-    REQUIRE(passive_close.action_count == 3);
+    CHECK(close_wait.state == tcp_fsm::TcpConnectionState::LastAck);
+    REQUIRE(passive_close.action_count == 1);
     CHECK(passive_close.actions[0].from == tcp_fsm::TcpConnectionState::CloseWait);
     CHECK(passive_close.actions[0].to == tcp_fsm::TcpConnectionState::LastAck);
-    CHECK(passive_close.actions[1].from == tcp_fsm::TcpConnectionState::LastAck);
-    CHECK(passive_close.actions[1].to == tcp_fsm::TcpConnectionState::Closed);
-    CHECK(passive_close.actions[2].kind == tcp_fsm::TcpActionKind::CloseConnection);
+
+    tcp_fsm::TcpStepResult passive_complete = tcp_fsm::tcp_complete_close_after_tx(close_wait);
+    CHECK(close_wait.state == tcp_fsm::TcpConnectionState::Closed);
+    REQUIRE(passive_complete.action_count == 2);
+    CHECK(passive_complete.actions[0].from == tcp_fsm::TcpConnectionState::LastAck);
+    CHECK(passive_complete.actions[0].to == tcp_fsm::TcpConnectionState::Closed);
+    CHECK(passive_complete.actions[1].kind == tcp_fsm::TcpActionKind::CloseConnection);
 }
 
 TEST_CASE("TCP non-SYN in Listen is dropped") {
@@ -2402,7 +2409,7 @@ TEST_CASE("Net dispatch sends TCP payload on established connection with resolve
     CHECK(tcp.view.payload[3] == 'P');
 }
 
-TEST_CASE("Net dispatch sends final TCP response and releases connection slot") {
+TEST_CASE("Net dispatch final TCP response is released only after TX completion") {
     constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
     constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
     const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
@@ -2434,28 +2441,15 @@ TEST_CASE("Net dispatch sends final TCP response and releases connection slot") 
 
     const size_t action = first_transmit_action(result);
     REQUIRE(action != static_cast<size_t>(-1));
-    CHECK_FALSE(stack.tcp_endpoint.slots[0].in_use);
-
-    bool observed_last_ack = false;
-    bool observed_closed = false;
-    bool observed_release = false;
-    for (size_t i = 0; i < result.action_count; ++i) {
-        observed_last_ack = observed_last_ack ||
-            (result.actions[i].kind == net_dispatch::NetActionKind::ObserveTransition &&
-             result.actions[i].from == tcp_fsm::TcpConnectionState::CloseWait &&
-             result.actions[i].to == tcp_fsm::TcpConnectionState::LastAck);
-        observed_closed = observed_closed ||
-            (result.actions[i].kind == net_dispatch::NetActionKind::ObserveTransition &&
-             result.actions[i].from == tcp_fsm::TcpConnectionState::LastAck &&
-             result.actions[i].to == tcp_fsm::TcpConnectionState::Closed);
-        observed_release = observed_release ||
-            result.actions[i].kind == net_dispatch::NetActionKind::TcpConnectionReleased;
-    }
-    CHECK(observed_last_ack);
-    CHECK(observed_closed);
-    CHECK(observed_release);
+    CHECK(stack.tcp_endpoint.slots[0].in_use);
+    CHECK_FALSE(stack.tcp_endpoint.slots[0].close_after_tx_pending);
+    CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::CloseWait);
+    CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001);
 
     const net_dispatch::NetAction& tx = result.actions[action];
+    CHECK(tx.tcp_kind == tcp_fsm::TcpActionKind::CloseConnection);
+    CHECK(tx.connection_index == 0);
+    CHECK(tx.payload_length == sizeof(payload));
     ethernet::EthernetFrameView frame{};
     REQUIRE(ethernet::parse_ethernet_frame(result.frames[tx.frame_index].bytes, tx.frame_size, &frame) ==
             ethernet::ParseResult::Ok);
@@ -2468,6 +2462,74 @@ TEST_CASE("Net dispatch sends final TCP response and releases connection slot") 
     CHECK(tcp.view.flags.fin);
     CHECK(tcp.view.seq.value == 0x1001);
     CHECK(tcp.view.ack.value == 102);
+
+    const net_dispatch::NetDispatchResult submitted =
+        net_dispatch::net_tcp_final_tx_submitted(stack, 0, static_cast<uint32_t>(tx.payload_length));
+    CHECK(stack.tcp_endpoint.slots[0].in_use);
+    CHECK(stack.tcp_endpoint.slots[0].close_after_tx_pending);
+    CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::LastAck);
+    CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001 + sizeof(payload) + 1);
+    bool observed_last_ack = false;
+    for (size_t i = 0; i < submitted.action_count; ++i) {
+        observed_last_ack = observed_last_ack ||
+            (submitted.actions[i].kind == net_dispatch::NetActionKind::ObserveTransition &&
+             submitted.actions[i].from == tcp_fsm::TcpConnectionState::CloseWait &&
+             submitted.actions[i].to == tcp_fsm::TcpConnectionState::LastAck);
+    }
+    CHECK(observed_last_ack);
+
+    const net_dispatch::NetDispatchResult completed =
+        net_dispatch::net_tcp_final_tx_completed(stack, 0);
+    CHECK_FALSE(stack.tcp_endpoint.slots[0].in_use);
+    bool observed_closed = false;
+    bool observed_release = false;
+    for (size_t i = 0; i < completed.action_count; ++i) {
+        observed_closed = observed_closed ||
+            (completed.actions[i].kind == net_dispatch::NetActionKind::ObserveTransition &&
+             completed.actions[i].from == tcp_fsm::TcpConnectionState::LastAck &&
+             completed.actions[i].to == tcp_fsm::TcpConnectionState::Closed);
+        observed_release = observed_release ||
+            completed.actions[i].kind == net_dispatch::NetActionKind::TcpConnectionReleased;
+    }
+    CHECK(observed_closed);
+    CHECK(observed_release);
+}
+
+TEST_CASE("Net dispatch failed final TX submission does not release connection") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
+    const uint8_t payload[] = {'H', 'T', 'T', 'P'};
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    stack.arp_cache.entries[0] = arp::ArpCacheEntry{
+        .ip = remote_ip,
+        .mac = remote_mac,
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+    stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .local_ip = local_ip,
+        .remote_ip = remote_ip,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::CloseWait,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 102},
+            .trace_id = 1,
+        },
+    };
+
+    const net_dispatch::NetDispatchResult result =
+        net_dispatch::net_send_tcp_payload_and_close(stack, 0, payload, sizeof(payload));
+    REQUIRE(first_transmit_action(result) != static_cast<size_t>(-1));
+
+    CHECK(stack.tcp_endpoint.slots[0].in_use);
+    CHECK_FALSE(stack.tcp_endpoint.slots[0].close_after_tx_pending);
+    CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::CloseWait);
+    CHECK(stack.tcp_endpoint.slots[0].connection.local_seq.value == 0x1001);
 }
 
 TEST_CASE("Repeated short TCP HTTP responses reuse connection slots after close") {
@@ -2513,7 +2575,23 @@ TEST_CASE("Repeated short TCP HTTP responses reuse connection slots after close"
 
         const net_dispatch::NetDispatchResult sent =
             net_dispatch::net_send_tcp_payload_and_close(stack, 0, response, sizeof(response));
-        REQUIRE(first_transmit_action(sent) != static_cast<size_t>(-1));
+        const size_t tx_action = first_transmit_action(sent);
+        REQUIRE(tx_action != static_cast<size_t>(-1));
+        CHECK(stack.tcp_endpoint.slots[0].in_use);
+
+        const net_dispatch::NetDispatchResult submitted =
+            net_dispatch::net_tcp_final_tx_submitted(
+                stack,
+                0,
+                static_cast<uint32_t>(sent.actions[tx_action].payload_length)
+            );
+        REQUIRE(submitted.action_count >= 1);
+        CHECK(stack.tcp_endpoint.slots[0].in_use);
+        CHECK(stack.tcp_endpoint.slots[0].close_after_tx_pending);
+
+        const net_dispatch::NetDispatchResult completed =
+            net_dispatch::net_tcp_final_tx_completed(stack, 0);
+        REQUIRE(completed.action_count >= 1);
         CHECK_FALSE(stack.tcp_endpoint.slots[0].in_use);
     }
 }

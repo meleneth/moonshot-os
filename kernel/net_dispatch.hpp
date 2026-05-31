@@ -88,4 +88,11 @@ NetDispatchResult net_send_tcp_payload_and_close(
     uint32_t payload_length
 );
 
+NetDispatchResult net_tcp_final_tx_submitted(
+    NetStack& stack,
+    size_t connection_index,
+    uint32_t payload_length
+);
+NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_index);
+
 } // namespace net_dispatch

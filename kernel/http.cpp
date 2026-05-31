@@ -7,6 +7,7 @@
 #include "http_response_buffer.hpp"
 #include "metrics.hpp"
 #include "mm/paging.hpp"
+#include "progress.hpp"
 #include "serial.hpp"
 #include "virtio_net.hpp"
 
@@ -405,7 +406,7 @@ void pump_serial_ingress() {
 void wait_for_queued_request() {
     serial::write("waiting for HTTP request event\n");
     while (!request.valid) {
-        virtio_net::poll_rx();
+        kernel_progress_once();
         pump_serial_ingress();
         if (!request.valid) {
             asm volatile("sti; pause" ::: "memory");

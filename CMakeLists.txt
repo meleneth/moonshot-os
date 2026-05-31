@@ -44,3 +44,18 @@ target_link_libraries(moonshot_http_pure_tests PRIVATE Catch2::Catch2WithMain)
 list(APPEND CMAKE_MODULE_PATH "${Catch2_SOURCE_DIR}/extras")
 include(Catch)
 catch_discover_tests(moonshot_http_pure_tests)
+
+add_executable(moonshot_progress_tests
+    tests/progress_tests.cpp
+    kernel/progress.cpp
+)
+
+target_compile_features(moonshot_progress_tests PRIVATE cxx_std_20)
+target_compile_options(moonshot_progress_tests PRIVATE -Wall -Wextra)
+target_include_directories(moonshot_progress_tests PRIVATE
+    kernel
+    shared
+)
+target_link_libraries(moonshot_progress_tests PRIVATE Catch2::Catch2WithMain)
+
+catch_discover_tests(moonshot_progress_tests)

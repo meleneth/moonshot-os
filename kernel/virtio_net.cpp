@@ -121,6 +121,14 @@ struct DriverState {
     mm::PhysAddr tx_payload_phys = 0;
     uint8_t* tx_payload = nullptr;
     bool tx_in_flight = false;
+    bool tx_closes_tcp_connection = false;
+    size_t tx_connection_index = static_cast<size_t>(-1);
+    bool pending_tx = false;
+    uint8_t pending_tx_frame[FRAME_BUFFER_SIZE]{};
+    uint32_t pending_tx_size = 0;
+    bool pending_tx_closes_tcp_connection = false;
+    size_t pending_tx_connection_index = static_cast<size_t>(-1);
+    uint32_t pending_tx_payload_length = 0;
 };
 
 struct RxDebugCounters {
@@ -150,7 +158,14 @@ uint8_t io_read8(uint16_t offset) {
     return arch::x86_64::inb(static_cast<uint16_t>(net.io_base + offset));
 }
 
-bool send_ethernet_frame(const uint8_t* frame, uint32_t frame_size);
+bool send_ethernet_frame(
+    const uint8_t* frame,
+    uint32_t frame_size,
+    bool closes_tcp_connection = false,
+    size_t connection_index = static_cast<size_t>(-1),
+    uint32_t tcp_payload_length = 0
+);
+void flush_pending_tx();
 
 uint16_t io_read16(uint16_t offset) {
     return arch::x86_64::inw(static_cast<uint16_t>(net.io_base + offset));
@@ -515,7 +530,16 @@ void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
         const net_dispatch::NetAction& action = result.actions[i];
         if (action.kind == net_dispatch::NetActionKind::TransmitFrame &&
             action.frame_index < result.frame_count) {
-            send_ethernet_frame(result.frames[action.frame_index].bytes, action.frame_size);
+            const bool closes_tcp_connection =
+                action.tcp_kind == tcp_fsm::TcpActionKind::CloseConnection &&
+                action.connection_index < tcp_endpoint::MAX_TCP_CONNECTIONS;
+            send_ethernet_frame(
+                result.frames[action.frame_index].bytes,
+                action.frame_size,
+                closes_tcp_connection,
+                action.connection_index,
+                static_cast<uint32_t>(action.payload_length)
+            );
         } else if (action.kind == net_dispatch::NetActionKind::TcpConnectionAllocated) {
             serial::write("virtio-net TCP allocated connection ");
             serial::write_hex(action.connection_index);
@@ -549,6 +573,41 @@ void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
             serial::write("\n");
         }
     }
+}
+
+bool has_drop_action(const net_dispatch::NetDispatchResult& result) {
+    for (size_t i = 0; i < result.action_count; ++i) {
+        if (result.actions[i].kind == net_dispatch::NetActionKind::Drop) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool queue_pending_tx(
+    const uint8_t* frame,
+    uint32_t frame_size,
+    bool closes_tcp_connection,
+    size_t connection_index,
+    uint32_t tcp_payload_length
+) {
+    if (frame == nullptr || frame_size > FRAME_BUFFER_SIZE || net.pending_tx) {
+        return false;
+    }
+
+    memcpy_local(net.pending_tx_frame, frame, frame_size);
+    net.pending_tx_size = frame_size;
+    net.pending_tx_closes_tcp_connection = closes_tcp_connection;
+    net.pending_tx_connection_index = connection_index;
+    net.pending_tx_payload_length = tcp_payload_length;
+    net.pending_tx = true;
+    serial::write("virtio-net TX deferred until queue is free");
+    if (closes_tcp_connection) {
+        serial::write(" final_tcp_conn ");
+        serial::write_hex(connection_index);
+    }
+    serial::write("\n");
+    return true;
 }
 
 void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
@@ -597,7 +656,16 @@ void poll_tx_complete() {
         serial::write_hex(used.len);
         serial::write("\n");
         if (used.id == TX_HEADER_DESC) {
+            const bool closes_tcp_connection = net.tx_closes_tcp_connection;
+            const size_t connection_index = net.tx_connection_index;
             net.tx_in_flight = false;
+            net.tx_closes_tcp_connection = false;
+            net.tx_connection_index = static_cast<size_t>(-1);
+            if (closes_tcp_connection) {
+                const net_dispatch::NetDispatchResult result =
+                    net_dispatch::net_tcp_final_tx_completed(net_stack, connection_index);
+                handle_net_dispatch_result(result);
+            }
         }
         tx.last_used_idx = static_cast<uint16_t>(tx.last_used_idx + 1);
     }
@@ -622,13 +690,21 @@ bool ensure_tx_buffers() {
     return true;
 }
 
-bool send_ethernet_frame(const uint8_t* frame, uint32_t frame_size) {
+bool send_ethernet_frame(
+    const uint8_t* frame,
+    uint32_t frame_size,
+    bool closes_tcp_connection,
+    size_t connection_index,
+    uint32_t tcp_payload_length
+) {
     if (!ensure_tx_buffers()) {
         return false;
     }
 
-    poll_tx_complete();
     if (net.tx_in_flight) {
+        if (queue_pending_tx(frame, frame_size, closes_tcp_connection, connection_index, tcp_payload_length)) {
+            return true;
+        }
         serial::write("virtio-net TX busy; dropping frame\n");
         return false;
     }
@@ -666,9 +742,21 @@ bool send_ethernet_frame(const uint8_t* frame, uint32_t frame_size) {
     net.tx.desc[TX_PAYLOAD_DESC].flags = 0;
     net.tx.desc[TX_PAYLOAD_DESC].next = 0;
 
+    if (closes_tcp_connection) {
+        const net_dispatch::NetDispatchResult result =
+            net_dispatch::net_tcp_final_tx_submitted(net_stack, connection_index, tcp_payload_length);
+        handle_net_dispatch_result(result);
+        if (has_drop_action(result)) {
+            serial::write("virtio-net TCP final TX submit rejected\n");
+            return false;
+        }
+    }
+
     net.tx.avail->ring[net.tx.avail->idx % net.tx.size] = TX_HEADER_DESC;
     net.tx.avail->idx = static_cast<uint16_t>(net.tx.avail->idx + 1);
     net.tx_in_flight = true;
+    net.tx_closes_tcp_connection = closes_tcp_connection;
+    net.tx_connection_index = closes_tcp_connection ? connection_index : static_cast<size_t>(-1);
     serial::write("virtio-net TX notify queue ");
     serial::write_hex(QUEUE_TX);
     serial::write(" avail_idx ");
@@ -679,8 +767,36 @@ bool send_ethernet_frame(const uint8_t* frame, uint32_t frame_size) {
     serial::write("virtio-net TX submitted frame size ");
     serial::write_hex(tx_size);
     serial::write("\n");
-    poll_tx_complete();
     return true;
+}
+
+void flush_pending_tx() {
+    if (!net.pending_tx || net.tx_in_flight) {
+        return;
+    }
+
+    uint8_t frame[FRAME_BUFFER_SIZE]{};
+    const uint32_t frame_size = net.pending_tx_size;
+    const bool closes_tcp_connection = net.pending_tx_closes_tcp_connection;
+    const size_t connection_index = net.pending_tx_connection_index;
+    const uint32_t tcp_payload_length = net.pending_tx_payload_length;
+    memcpy_local(frame, net.pending_tx_frame, frame_size);
+
+    net.pending_tx = false;
+    net.pending_tx_size = 0;
+    net.pending_tx_closes_tcp_connection = false;
+    net.pending_tx_connection_index = static_cast<size_t>(-1);
+    net.pending_tx_payload_length = 0;
+
+    serial::write("virtio-net TX retry");
+    if (closes_tcp_connection) {
+        serial::write(" final_tcp_conn ");
+        serial::write_hex(connection_index);
+    }
+    serial::write("\n");
+    if (!send_ethernet_frame(frame, frame_size, closes_tcp_connection, connection_index, tcp_payload_length)) {
+        serial::write("virtio-net TX retry failed\n");
+    }
 }
 
 void send_dummy_broadcast() {
@@ -850,7 +966,16 @@ void poll_rx() {
         }
     }
 
+}
+
+void net_progress_once() {
+    if (!net.ready) return;
+
     poll_tx_complete();
+    flush_pending_tx();
+    poll_rx();
+    poll_tx_complete();
+    flush_pending_tx();
 }
 
 void send_metrics_frame() {

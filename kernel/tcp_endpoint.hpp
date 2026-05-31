@@ -64,7 +64,8 @@ struct PacketBuildOutput {
 };
 
 struct TcpConnectionSlot {
-    bool in_use;
+    bool in_use = false;
+    bool close_after_tx_pending = false;
     ipv4_route::Ipv4Address local_ip;
     ipv4_route::Ipv4Address remote_ip;
     tcp_fsm::TcpConnection connection;
