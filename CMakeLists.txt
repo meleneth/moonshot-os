@@ -26,6 +26,8 @@ add_executable(moonshot_http_pure_tests
     kernel/tcp_endpoint.cpp
     kernel/tcp_fsm.cpp
     kernel/tcp_segment.cpp
+    kernel/udp.cpp
+    kernel/udp_endpoint.cpp
 )
 
 target_compile_features(moonshot_http_pure_tests PRIVATE cxx_std_20)

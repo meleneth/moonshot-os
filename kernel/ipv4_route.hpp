@@ -7,6 +7,7 @@ namespace ipv4_route {
 constexpr uint8_t IPV4_MIN_HEADER_SIZE = 20;
 constexpr uint8_t IPV4_MAX_HEADER_SIZE = 60;
 constexpr uint8_t IPV4_PROTOCOL_TCP = 6;
+constexpr uint8_t IPV4_PROTOCOL_UDP = 17;
 
 struct Ipv4Address {
     uint32_t value;
@@ -56,6 +57,7 @@ ParseResult parse_packet(const uint8_t* bytes, uint64_t size, Ipv4PacketView* ou
 
 enum class RouteActionKind {
     DeliverTcp,
+    DeliverUdp,
     Drop,
 };
 

@@ -12,6 +12,8 @@
 #include "tcp_endpoint.hpp"
 #include "tcp_fsm.hpp"
 #include "tcp_segment.hpp"
+#include "udp.hpp"
+#include "udp_endpoint.hpp"
 
 #include <array>
 #include <cstdint>
@@ -67,6 +69,33 @@ ipv4_route::Ipv4PacketView tcp_endpoint_packet(ipv4_route::Ipv4Address src, ipv4
         .payload_length = 0,
         .header_length = ipv4_route::IPV4_MIN_HEADER_SIZE,
         .total_length = ipv4_route::IPV4_MIN_HEADER_SIZE,
+    };
+}
+
+ipv4_route::Ipv4PacketView udp_endpoint_packet(ipv4_route::Ipv4Address src, ipv4_route::Ipv4Address dst) {
+    return ipv4_route::Ipv4PacketView{
+        .src = src,
+        .dst = dst,
+        .protocol = ipv4_route::IPV4_PROTOCOL_UDP,
+        .ttl = 64,
+        .identification = 0,
+        .fragment_offset = 0,
+        .more_fragments = false,
+        .payload = nullptr,
+        .payload_length = 0,
+        .header_length = ipv4_route::IPV4_MIN_HEADER_SIZE,
+        .total_length = ipv4_route::IPV4_MIN_HEADER_SIZE,
+    };
+}
+
+udp::UdpDatagramView udp_datagram(uint16_t src_port, uint16_t dst_port) {
+    return udp::UdpDatagramView{
+        .src_port = src_port,
+        .dst_port = dst_port,
+        .length = udp::UDP_HEADER_SIZE,
+        .checksum = 0,
+        .payload = nullptr,
+        .payload_length = 0,
     };
 }
 
@@ -792,6 +821,205 @@ TEST_CASE("TCP segment builder rejects malformed shapes without writing past cap
     CHECK(tcp_segment::build_segment(request, nullptr, sizeof(bytes)).result == tcp_segment::BuildResult::NullOutput);
 }
 
+TEST_CASE("UDP parser accepts valid datagram") {
+    const uint8_t bytes[] = {
+        0xc0, 0x00, 0x00, 0x44,
+        0x00, 0x0a, 0x12, 0x34,
+        'h', 'i',
+    };
+
+    const udp::UdpParseResult parsed = udp::parse_udp_datagram(bytes, sizeof(bytes));
+
+    REQUIRE(parsed.status == udp::UdpParseStatus::Ok);
+    CHECK(parsed.datagram.src_port == 49152);
+    CHECK(parsed.datagram.dst_port == 68);
+    CHECK(parsed.datagram.length == 10);
+    CHECK(parsed.datagram.checksum == 0x1234);
+    CHECK(parsed.datagram.payload_length == 2);
+    REQUIRE(parsed.datagram.payload == bytes + udp::UDP_HEADER_SIZE);
+    CHECK(parsed.datagram.payload[0] == 'h');
+    CHECK(parsed.datagram.payload[1] == 'i');
+}
+
+TEST_CASE("UDP parser rejects truncated header and payload length mismatch") {
+    const uint8_t truncated_header[] = {0x00, 0x35, 0x00, 0x44, 0x00, 0x08, 0x00};
+    CHECK(udp::parse_udp_datagram(truncated_header, sizeof(truncated_header)).status == udp::UdpParseStatus::TooShort);
+
+    const uint8_t length_too_small[] = {0x00, 0x35, 0x00, 0x44, 0x00, 0x07, 0x00, 0x00};
+    CHECK(udp::parse_udp_datagram(length_too_small, sizeof(length_too_small)).status == udp::UdpParseStatus::LengthTooSmall);
+
+    const uint8_t payload_mismatch[] = {0x00, 0x35, 0x00, 0x44, 0x00, 0x0a, 0x00, 0x00, 'x'};
+    CHECK(udp::parse_udp_datagram(payload_mismatch, sizeof(payload_mismatch)).status == udp::UdpParseStatus::PayloadLengthMismatch);
+
+    CHECK(udp::parse_udp_datagram(nullptr, 0).status == udp::UdpParseStatus::NullInput);
+}
+
+TEST_CASE("UDP parser preserves zero checksum field") {
+    const uint8_t bytes[] = {
+        0x00, 0x35, 0x00, 0x44,
+        0x00, 0x08, 0x00, 0x00,
+    };
+
+    const udp::UdpParseResult parsed = udp::parse_udp_datagram(bytes, sizeof(bytes));
+
+    REQUIRE(parsed.status == udp::UdpParseStatus::Ok);
+    CHECK(parsed.datagram.checksum == 0);
+    CHECK(parsed.datagram.payload == nullptr);
+    CHECK(parsed.datagram.payload_length == 0);
+}
+
+TEST_CASE("UDP builder generates valid datagram and checksum") {
+    const uint8_t payload[] = {'h', 'i'};
+    uint8_t bytes[16]{};
+
+    const udp::UdpBuildResult built = udp::build_udp_datagram(
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        49152,
+        68,
+        payload,
+        sizeof(payload),
+        bytes,
+        sizeof(bytes)
+    );
+
+    REQUIRE(built.status == udp::UdpBuildStatus::Ok);
+    REQUIRE(built.size == 10);
+    CHECK(bytes[0] == 0xc0);
+    CHECK(bytes[1] == 0x00);
+    CHECK(bytes[2] == 0x00);
+    CHECK(bytes[3] == 0x44);
+    CHECK(bytes[4] == 0x00);
+    CHECK(bytes[5] == 0x0a);
+    CHECK(bytes[6] == 0xbf);
+    CHECK(bytes[7] == 0x1b);
+    CHECK(bytes[8] == 'h');
+    CHECK(bytes[9] == 'i');
+
+    const udp::UdpParseResult parsed = udp::parse_udp_datagram(bytes, built.size);
+    REQUIRE(parsed.status == udp::UdpParseStatus::Ok);
+    CHECK(parsed.datagram.checksum == 0xbf1b);
+}
+
+TEST_CASE("UDP builder supports zero payload") {
+    uint8_t bytes[udp::UDP_HEADER_SIZE]{};
+
+    const udp::UdpBuildResult built = udp::build_udp_datagram(
+        ipv4_route::ipv4_addr(10, 0, 2, 15),
+        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        1234,
+        5678,
+        nullptr,
+        0,
+        bytes,
+        sizeof(bytes)
+    );
+
+    REQUIRE(built.status == udp::UdpBuildStatus::Ok);
+    CHECK(built.size == udp::UDP_HEADER_SIZE);
+    CHECK(bytes[4] == 0x00);
+    CHECK(bytes[5] == udp::UDP_HEADER_SIZE);
+}
+
+TEST_CASE("UDP builder rejects malformed output shapes") {
+    uint8_t bytes[udp::UDP_HEADER_SIZE]{};
+    const uint8_t payload[] = {'x'};
+
+    CHECK(udp::build_udp_datagram(
+              ipv4_route::ipv4_addr(10, 0, 2, 15),
+              ipv4_route::ipv4_addr(10, 0, 2, 2),
+              1,
+              2,
+              payload,
+              sizeof(payload),
+              bytes,
+              sizeof(bytes))
+              .status == udp::UdpBuildStatus::BufferTooSmall);
+
+    CHECK(udp::build_udp_datagram(
+              ipv4_route::ipv4_addr(10, 0, 2, 15),
+              ipv4_route::ipv4_addr(10, 0, 2, 2),
+              1,
+              2,
+              nullptr,
+              sizeof(payload),
+              bytes,
+              sizeof(bytes))
+              .status == udp::UdpBuildStatus::InvalidPayload);
+
+    CHECK(udp::build_udp_datagram(
+              ipv4_route::ipv4_addr(10, 0, 2, 15),
+              ipv4_route::ipv4_addr(10, 0, 2, 2),
+              1,
+              2,
+              payload,
+              sizeof(payload),
+              nullptr,
+              sizeof(bytes))
+              .status == udp::UdpBuildStatus::NullOutput);
+}
+
+TEST_CASE("UDP endpoint emits readable event for listening port") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    udp_endpoint::UdpEndpoint endpoint = udp_endpoint::make_endpoint(local);
+    REQUIRE(udp_endpoint::udp_endpoint_listen(endpoint, 68));
+
+    const udp_endpoint::UdpEndpointResult result =
+        udp_endpoint::udp_endpoint_receive(endpoint, udp_endpoint_packet(remote, local), udp_datagram(49152, 68));
+
+    REQUIRE(result.kind == udp_endpoint::ReceiveResultKind::Delivered);
+    REQUIRE(result.event_count == 1);
+    CHECK(result.events[0].kind == udp_endpoint::UdpEventKind::UdpReadable);
+    CHECK(result.events[0].local_port == 68);
+    CHECK(result.events[0].remote_port == 49152);
+    CHECK(result.listener_index == 0);
+}
+
+TEST_CASE("UDP endpoint emits drop for unbound port") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    udp_endpoint::UdpEndpoint endpoint = udp_endpoint::make_endpoint(local);
+    REQUIRE(udp_endpoint::udp_endpoint_listen(endpoint, 68));
+
+    const udp_endpoint::UdpEndpointResult result =
+        udp_endpoint::udp_endpoint_receive(endpoint, udp_endpoint_packet(remote, local), udp_datagram(49152, 67));
+
+    REQUIRE(result.kind == udp_endpoint::ReceiveResultKind::Drop);
+    REQUIRE(result.event_count == 1);
+    CHECK(result.events[0].kind == udp_endpoint::UdpEventKind::Drop);
+    CHECK(result.listener_index == udp_endpoint::UDP_NO_LISTENER_INDEX);
+}
+
+TEST_CASE("UDP endpoint dispatches across multiple listeners") {
+    constexpr ipv4_route::Ipv4Address local = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    udp_endpoint::UdpEndpoint endpoint = udp_endpoint::make_endpoint(local);
+    REQUIRE(udp_endpoint::udp_endpoint_listen(endpoint, 67));
+    REQUIRE(udp_endpoint::udp_endpoint_listen(endpoint, 68));
+    REQUIRE(udp_endpoint::udp_endpoint_listen(endpoint, 5353));
+
+    const udp_endpoint::UdpEndpointResult result =
+        udp_endpoint::udp_endpoint_receive(endpoint, udp_endpoint_packet(remote, local), udp_datagram(49152, 5353));
+
+    REQUIRE(result.kind == udp_endpoint::ReceiveResultKind::Delivered);
+    REQUIRE(result.event_count == 1);
+    CHECK(result.events[0].kind == udp_endpoint::UdpEventKind::UdpReadable);
+    CHECK(result.events[0].listener_index == 2);
+    CHECK(result.events[0].local_port == 5353);
+}
+
+TEST_CASE("UDP endpoint listener table handles duplicates and capacity") {
+    udp_endpoint::UdpEndpoint endpoint = udp_endpoint::make_endpoint(ipv4_route::ipv4_addr(10, 0, 2, 15));
+
+    for (size_t i = 0; i < udp_endpoint::MAX_UDP_LISTENERS; ++i) {
+        REQUIRE(udp_endpoint::udp_endpoint_listen(endpoint, static_cast<uint16_t>(1000 + i)));
+    }
+
+    CHECK(udp_endpoint::udp_endpoint_listen(endpoint, 1001));
+    CHECK_FALSE(udp_endpoint::udp_endpoint_listen(endpoint, 2000));
+}
+
 TEST_CASE("IPv4 router delivers local TCP payload") {
     const uint8_t packet[] = {
         0x45, 0x00, 0x00, 0x28,
@@ -822,6 +1050,31 @@ TEST_CASE("IPv4 router delivers local TCP payload") {
     REQUIRE(route.packet.payload == packet + ipv4_route::IPV4_MIN_HEADER_SIZE);
 }
 
+TEST_CASE("IPv4 router delivers local UDP payload") {
+    const uint8_t packet[] = {
+        0x45, 0x00, 0x00, 0x1c,
+        0x12, 0x34, 0x00, 0x00,
+        0x40, 0x11, 0x00, 0x00,
+        10, 0, 2, 2,
+        10, 0, 2, 15,
+        0xc0, 0x00, 0x00, 0x44,
+        0x00, 0x08, 0x00, 0x00,
+    };
+    const ipv4_route::RouteConfig config{
+        .local_address = ipv4_route::ipv4_addr(10, 0, 2, 15),
+        .accept_limited_broadcast = true,
+    };
+
+    const ipv4_route::RouteResult route = ipv4_route::route_packet(config, packet, sizeof(packet));
+
+    CHECK(route.action == ipv4_route::RouteActionKind::DeliverUdp);
+    CHECK(route.drop_reason == ipv4_route::DropReason::None);
+    CHECK(route.parse_result == ipv4_route::ParseResult::Ok);
+    CHECK(route.packet.protocol == ipv4_route::IPV4_PROTOCOL_UDP);
+    REQUIRE(route.packet.payload_length == udp::UDP_HEADER_SIZE);
+    REQUIRE(route.packet.payload == packet + ipv4_route::IPV4_MIN_HEADER_SIZE);
+}
+
 TEST_CASE("IPv4 router drops packets not addressed to local host") {
     uint8_t packet[] = {
         0x45, 0x00, 0x00, 0x14,
@@ -843,10 +1096,10 @@ TEST_CASE("IPv4 router drops packets not addressed to local host") {
 }
 
 TEST_CASE("IPv4 router drops unsupported protocols and fragments") {
-    uint8_t udp_packet[] = {
+    uint8_t unsupported_packet[] = {
         0x45, 0x00, 0x00, 0x14,
         0x00, 0x01, 0x00, 0x00,
-        0x40, 0x11, 0x00, 0x00,
+        0x40, 0x01, 0x00, 0x00,
         10, 0, 2, 2,
         10, 0, 2, 15,
     };
@@ -862,9 +1115,10 @@ TEST_CASE("IPv4 router drops unsupported protocols and fragments") {
         .accept_limited_broadcast = true,
     };
 
-    const ipv4_route::RouteResult udp_route = ipv4_route::route_packet(config, udp_packet, sizeof(udp_packet));
-    CHECK(udp_route.action == ipv4_route::RouteActionKind::Drop);
-    CHECK(udp_route.drop_reason == ipv4_route::DropReason::UnsupportedProtocol);
+    const ipv4_route::RouteResult unsupported_route =
+        ipv4_route::route_packet(config, unsupported_packet, sizeof(unsupported_packet));
+    CHECK(unsupported_route.action == ipv4_route::RouteActionKind::Drop);
+    CHECK(unsupported_route.drop_reason == ipv4_route::DropReason::UnsupportedProtocol);
 
     const ipv4_route::RouteResult fragment_route = ipv4_route::route_packet(config, fragment, sizeof(fragment));
     CHECK(fragment_route.action == ipv4_route::RouteActionKind::Drop);

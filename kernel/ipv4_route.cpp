@@ -98,18 +98,26 @@ RouteResult route_packet(const RouteConfig& config, const uint8_t* bytes, uint64
             .packet = packet,
         };
     }
-    if (packet.protocol != IPV4_PROTOCOL_TCP) {
+    if (packet.protocol == IPV4_PROTOCOL_TCP) {
         return RouteResult{
-            .action = RouteActionKind::Drop,
-            .drop_reason = DropReason::UnsupportedProtocol,
+            .action = RouteActionKind::DeliverTcp,
+            .drop_reason = DropReason::None,
+            .parse_result = parsed,
+            .packet = packet,
+        };
+    }
+    if (packet.protocol == IPV4_PROTOCOL_UDP) {
+        return RouteResult{
+            .action = RouteActionKind::DeliverUdp,
+            .drop_reason = DropReason::None,
             .parse_result = parsed,
             .packet = packet,
         };
     }
 
     return RouteResult{
-        .action = RouteActionKind::DeliverTcp,
-        .drop_reason = DropReason::None,
+        .action = RouteActionKind::Drop,
+        .drop_reason = DropReason::UnsupportedProtocol,
         .parse_result = parsed,
         .packet = packet,
     };
