@@ -4,6 +4,7 @@
 #include "http_ingress.hpp"
 #include "http_lifecycle.hpp"
 #include "http_parse.hpp"
+#include "http_response_buffer.hpp"
 #include "metrics.hpp"
 #include "mm/paging.hpp"
 #include "serial.hpp"
@@ -48,8 +49,7 @@ http_lifecycle::ResponseLifecycle response_lifecycle{};
 bool request_has_tcp_connection = false;
 size_t request_tcp_connection_index = static_cast<size_t>(-1);
 uint8_t network_response_buffer[NETWORK_RESPONSE_BUFFER_SIZE]{};
-uint64_t network_response_size = 0;
-bool network_response_overflow = false;
+http_response_buffer::ResponseBuffer network_response{};
 bool line_discarding = false;
 bool saw_carriage_return = false;
 uint32_t last_reported_input_dropped = 0;
@@ -138,8 +138,7 @@ bool read_user_bytes(uint64_t ptr, uint64_t size) {
 
 void reset_response_state() {
     response_lifecycle.reset();
-    network_response_size = 0;
-    network_response_overflow = false;
+    http_response_buffer::reset(network_response, network_response_buffer, NETWORK_RESPONSE_BUFFER_SIZE);
 }
 
 bool response_cap_valid() {
@@ -224,23 +223,10 @@ bool enqueue_request_line(const char* line, uint64_t size) {
 }
 
 bool append_network_response_bytes(const uint8_t* bytes, uint64_t size) {
-    if (!request_has_tcp_connection || network_response_overflow) {
+    if (!request_has_tcp_connection || network_response.overflow) {
         return false;
     }
-    if (bytes == nullptr && size != 0) {
-        network_response_overflow = true;
-        return false;
-    }
-    if (network_response_size > NETWORK_RESPONSE_BUFFER_SIZE ||
-        size > NETWORK_RESPONSE_BUFFER_SIZE - network_response_size) {
-        network_response_overflow = true;
-        return false;
-    }
-    for (uint64_t i = 0; i < size; ++i) {
-        network_response_buffer[network_response_size + i] = bytes[i];
-    }
-    network_response_size += size;
-    return true;
+    return http_response_buffer::append_bytes(network_response, bytes, size);
 }
 
 bool append_network_response_cstr(const char* text) {
@@ -249,6 +235,27 @@ bool append_network_response_cstr(const char* text) {
         ++size;
     }
     return append_network_response_bytes(reinterpret_cast<const uint8_t*>(text), size);
+}
+
+bool append_network_response_header(moonshot::ByteSpan name, moonshot::ByteSpan value) {
+    if (!request_has_tcp_connection || network_response.overflow) {
+        return false;
+    }
+    return http_response_buffer::append_header(network_response, name, value);
+}
+
+bool append_network_response_body(const uint8_t* bytes, uint64_t size) {
+    if (!request_has_tcp_connection || network_response.overflow) {
+        return false;
+    }
+    return http_response_buffer::append_body(network_response, bytes, size);
+}
+
+bool finish_network_response() {
+    if (!request_has_tcp_connection || network_response.overflow) {
+        return !network_response.overflow;
+    }
+    return http_response_buffer::finish(network_response);
 }
 
 bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::HttpIngressSource source) {
@@ -515,7 +522,6 @@ void write_status(uint64_t status) {
 void write_header_body_separator_if_needed(http_lifecycle::ResponseState previous_state) {
     if (previous_state == http_lifecycle::ResponseState::HeadersOpen) {
         serial::write("\n");
-        append_network_response_cstr("\n");
     }
 }
 
@@ -564,13 +570,10 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             return moonshot::ERR_INVALID;
         }
         serial::write(reinterpret_cast<const char*>(args->name.data), args->name.size);
-        append_network_response_bytes(args->name.data, args->name.size);
         serial::write(": ");
-        append_network_response_cstr(": ");
         serial::write(reinterpret_cast<const char*>(args->value.data), args->value.size);
-        append_network_response_bytes(args->value.data, args->value.size);
         serial::write("\n");
-        append_network_response_cstr("\n");
+        append_network_response_header(args->name, args->value);
         return moonshot::OK;
     }
     case moonshot::HttpResponseOp::Write:
@@ -591,7 +594,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             write_header_body_separator_if_needed(previous_state);
         }
         serial::write(reinterpret_cast<const char*>(arg0), static_cast<size_t>(arg1));
-        append_network_response_bytes(reinterpret_cast<const uint8_t*>(arg0), arg1);
+        append_network_response_body(reinterpret_cast<const uint8_t*>(arg0), arg1);
         return arg1;
     case moonshot::HttpResponseOp::Writev: {
         metrics::increment(metrics::Counter::WritevCallsTotal);
@@ -650,7 +653,7 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
         for (uint64_t i = 0; i < arg1; ++i) {
             const moonshot::ByteSpan span = spans[i];
             serial::write(reinterpret_cast<const char*>(span.data), span.size);
-            append_network_response_bytes(span.data, span.size);
+            append_network_response_body(span.data, span.size);
         }
         return total;
     }
@@ -660,13 +663,14 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             return moonshot::ERR_INVALID;
         }
         if (request_has_tcp_connection) {
-            if (network_response_overflow) {
+            finish_network_response();
+            if (network_response.overflow) {
                 serial::write("HTTP network response too large; not sending TCP response\n");
             } else {
                 const bool sent = virtio_net::send_tcp_http_response(
                     request_tcp_connection_index,
-                    network_response_buffer,
-                    network_response_size
+                    network_response.data,
+                    network_response.size
                 );
                 serial::write("HTTP network response TCP send ");
                 serial::write(sent ? "queued\n" : "failed\n");

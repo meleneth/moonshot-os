@@ -22,6 +22,7 @@ add_executable(moonshot_http_pure_tests
     kernel/http_parse.cpp
     kernel/http_ingress.cpp
     kernel/http_lifecycle.cpp
+    kernel/http_response_buffer.cpp
     kernel/ipv4_route.cpp
     kernel/metrics.cpp
     kernel/net_dispatch.cpp

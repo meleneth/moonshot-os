@@ -1,0 +1,29 @@
+#pragma once
+
+#include "moonshot_abi.hpp"
+
+#include <stdint.h>
+
+namespace http_response_buffer {
+
+struct ResponseBuffer {
+    uint8_t* data;
+    uint64_t capacity;
+    uint64_t size;
+    uint64_t header_end;
+    uint64_t body_size;
+    bool overflow;
+    bool has_content_length;
+    bool separator_written;
+};
+
+void reset(ResponseBuffer& buffer, uint8_t* data, uint64_t capacity);
+bool append_bytes(ResponseBuffer& buffer, const uint8_t* bytes, uint64_t size);
+bool append_cstr(ResponseBuffer& buffer, const char* text);
+bool append_header(ResponseBuffer& buffer, moonshot::ByteSpan name, moonshot::ByteSpan value);
+bool append_body(ResponseBuffer& buffer, const uint8_t* bytes, uint64_t size);
+bool finish(ResponseBuffer& buffer);
+bool header_name_is_content_length(moonshot::ByteSpan name);
+bool write_decimal_u64(uint64_t value, char* out, uint64_t capacity, uint64_t* size);
+
+} // namespace http_response_buffer
