@@ -163,7 +163,7 @@ uint8_t io_read8(uint16_t offset) {
     return arch::x86_64::inb(static_cast<uint16_t>(net.io_base + offset));
 }
 
-bool send_ethernet_frame(
+virtio_net::TransmitResult send_ethernet_frame(
     const uint8_t* frame,
     uint32_t frame_size,
     bool closes_tcp_connection = false,
@@ -717,11 +717,14 @@ void dump_tcp_slots() {
     }
 }
 
-void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
+virtio_net::TransmitResult handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
+    virtio_net::TransmitResult transmit_result = virtio_net::TransmitResult::Rejected;
+    bool saw_transmit = false;
     for (size_t i = 0; i < result.action_count; ++i) {
         const net_dispatch::NetAction& action = result.actions[i];
         if (action.kind == net_dispatch::NetActionKind::TransmitFrame &&
             action.frame_index < result.frame_count) {
+            saw_transmit = true;
             const bool closes_tcp_connection =
                 action.tcp_kind == tcp_fsm::TcpActionKind::CloseConnection &&
                 action.connection_index < tcp_endpoint::MAX_TCP_CONNECTIONS;
@@ -747,9 +750,10 @@ void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
                     static_cast<uint32_t>(action.payload_length)
                 )) {
                 serial::write("virtio-net dispatch transmit deferred from RX\n");
+                transmit_result = virtio_net::TransmitResult::Deferred;
                 continue;
             }
-            send_ethernet_frame(
+            transmit_result = send_ethernet_frame(
                 result.frames[action.frame_index].bytes,
                 action.frame_size,
                 closes_tcp_connection,
@@ -794,6 +798,7 @@ void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
             serial::write("virtio-net dispatch drop action\n");
         }
     }
+    return saw_transmit ? transmit_result : virtio_net::TransmitResult::Rejected;
 }
 
 bool has_drop_action(const net_dispatch::NetDispatchResult& result) {
@@ -903,6 +908,7 @@ void poll_tx_complete() {
             net.tx_closes_tcp_connection = false;
             net.tx_connection_index = static_cast<size_t>(-1);
             if (closes_tcp_connection) {
+                http::network_response_tx_completed(connection_index);
                 const net_dispatch::NetDispatchResult result =
                     net_dispatch::net_tcp_final_tx_completed(net_stack, connection_index);
                 handle_net_dispatch_result(result);
@@ -931,7 +937,7 @@ bool ensure_tx_buffers() {
     return true;
 }
 
-bool send_ethernet_frame(
+virtio_net::TransmitResult send_ethernet_frame(
     const uint8_t* frame,
     uint32_t frame_size,
     bool closes_tcp_connection,
@@ -945,13 +951,13 @@ bool send_ethernet_frame(
     serial::write("\n");
     if (!ensure_tx_buffers()) {
         serial::write("virtio-net TX ensure buffers failed\n");
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
     serial::write("virtio-net TX buffers ready\n");
 
     if (tx_in_flight()) {
         if (queue_pending_tx(frame, frame_size, closes_tcp_connection, connection_index, tcp_payload_length)) {
-            return true;
+            return virtio_net::TransmitResult::Deferred;
         }
         serial::write("virtio-net TX busy; dropping frame\n");
         if (closes_tcp_connection) {
@@ -962,14 +968,14 @@ bool send_ethernet_frame(
             );
             handle_net_dispatch_result(aborted);
         }
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
 
     tcp_tx_lifecycle::Transition attempted =
         tcp_tx_lifecycle::process(net.tx_lifecycle, tcp_tx_lifecycle::Event::SubmitAttempted);
     log_tx_lifecycle_transition("submitted", attempted, closes_tcp_connection, connection_index);
     if (!attempted.valid) {
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
 
     constexpr uint32_t MIN_ETHERNET_FRAME_SIZE = 60;
@@ -984,7 +990,7 @@ bool send_ethernet_frame(
             );
             handle_net_dispatch_result(aborted);
         }
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
     if (frame_size < ETH_HEADER_SIZE) {
         serial::write("virtio-net TX frame too small\n");
@@ -997,7 +1003,7 @@ bool send_ethernet_frame(
             );
             handle_net_dispatch_result(aborted);
         }
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
     if (frame_size > FRAME_BUFFER_SIZE) {
         serial::write("virtio-net TX frame too large\n");
@@ -1010,7 +1016,7 @@ bool send_ethernet_frame(
             );
             handle_net_dispatch_result(aborted);
         }
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
 
     uint32_t tx_size = frame_size;
@@ -1050,7 +1056,7 @@ bool send_ethernet_frame(
                 tcp_endpoint::TcpReleaseReason::TxAbort
             );
             handle_net_dispatch_result(aborted);
-            return false;
+            return virtio_net::TransmitResult::Rejected;
         }
     }
 
@@ -1061,7 +1067,7 @@ bool send_ethernet_frame(
     log_tx_lifecycle_transition("submitted", submitted, closes_tcp_connection, connection_index);
     if (!submitted.valid) {
         fail_current_tx_attempt(closes_tcp_connection, connection_index);
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
     net.tx_closes_tcp_connection = closes_tcp_connection;
     net.tx_connection_index = closes_tcp_connection ? connection_index : static_cast<size_t>(-1);
@@ -1075,7 +1081,7 @@ bool send_ethernet_frame(
     serial::write("virtio-net TX submitted frame size ");
     serial::write_hex(tx_size);
     serial::write("\n");
-    return true;
+    return virtio_net::TransmitResult::Submitted;
 }
 
 void flush_pending_tx() {
@@ -1107,7 +1113,8 @@ void flush_pending_tx() {
         serial::write_hex(connection_index);
     }
     serial::write("\n");
-    if (!send_ethernet_frame(frame, frame_size, closes_tcp_connection, connection_index, tcp_payload_length)) {
+    if (send_ethernet_frame(frame, frame_size, closes_tcp_connection, connection_index, tcp_payload_length) ==
+        virtio_net::TransmitResult::Rejected) {
         serial::write("virtio-net TX retry failed\n");
     }
 }
@@ -1348,13 +1355,17 @@ void send_metrics_frame() {
     send_ethernet_frame(frame, static_cast<uint32_t>(built.size));
 }
 
-bool send_tcp_http_response(size_t connection_index, const uint8_t* payload, uint64_t payload_length) {
+virtio_net::TransmitResult send_tcp_http_response(
+    size_t connection_index,
+    const uint8_t* payload,
+    uint64_t payload_length
+) {
     if (!net.ready) {
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
     if (payload_length > UINT32_MAX) {
         serial::write("virtio-net TCP HTTP response too large\n");
-        return false;
+        return virtio_net::TransmitResult::Rejected;
     }
 
     serial::write("virtio-net TCP HTTP response bridge conn ");
@@ -1369,14 +1380,15 @@ bool send_tcp_http_response(size_t connection_index, const uint8_t* payload, uin
         payload,
         static_cast<uint32_t>(payload_length)
     );
-    handle_net_dispatch_result(result);
-
-    bool transmitted = false;
-    for (size_t i = 0; i < result.action_count; ++i) {
-        transmitted = transmitted || result.actions[i].kind == net_dispatch::NetActionKind::TransmitFrame;
-    }
+    const virtio_net::TransmitResult transmitted = handle_net_dispatch_result(result);
     serial::write("virtio-net TCP HTTP response bridge ");
-    serial::write(transmitted ? "transmitted\n" : "not transmitted\n");
+    if (transmitted == virtio_net::TransmitResult::Submitted) {
+        serial::write("submitted\n");
+    } else if (transmitted == virtio_net::TransmitResult::Deferred) {
+        serial::write("deferred\n");
+    } else {
+        serial::write("not transmitted\n");
+    }
     return transmitted;
 }
 

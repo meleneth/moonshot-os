@@ -2,6 +2,7 @@
 
 #include "moonshot_abi.hpp"
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace http_lifecycle {
@@ -18,8 +19,40 @@ struct WritevValidation {
     bool ok;
 };
 
+struct DeferredResponseCompletion {
+    bool tx_pending = false;
+    bool event_finish_requested = false;
+    uint64_t event_id = 0;
+    size_t connection_index = static_cast<size_t>(-1);
+};
+
+enum class EventFinishResult {
+    Completed,
+    DeferredUntilTxComplete,
+    Rejected,
+};
+
+enum class DeferredTxCompleteResult {
+    NoMatch,
+    AwaitingEventFinish,
+    FinishedEvent,
+};
+
 bool checked_span_array_size(uint64_t count, uint64_t* size);
 WritevValidation validate_writev_shape(const moonshot::ByteSpan* spans, uint64_t count);
+void begin_deferred_response_completion(
+    DeferredResponseCompletion& completion,
+    uint64_t event_id,
+    size_t connection_index
+);
+EventFinishResult request_event_finish(
+    DeferredResponseCompletion& completion,
+    uint64_t event_id
+);
+DeferredTxCompleteResult complete_deferred_response_tx(
+    DeferredResponseCompletion& completion,
+    size_t connection_index
+);
 
 class ResponseLifecycle {
 public:

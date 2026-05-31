@@ -34,6 +34,47 @@ WritevValidation validate_writev_shape(const moonshot::ByteSpan* spans, uint64_t
     return WritevValidation{.total = total, .ok = true};
 }
 
+void begin_deferred_response_completion(
+    DeferredResponseCompletion& completion,
+    uint64_t event_id,
+    size_t connection_index
+) {
+    completion.tx_pending = true;
+    completion.event_finish_requested = false;
+    completion.event_id = event_id;
+    completion.connection_index = connection_index;
+}
+
+EventFinishResult request_event_finish(
+    DeferredResponseCompletion& completion,
+    uint64_t event_id
+) {
+    if (!completion.tx_pending) {
+        return EventFinishResult::Completed;
+    }
+    if (completion.event_id != event_id || completion.event_finish_requested) {
+        return EventFinishResult::Rejected;
+    }
+    completion.event_finish_requested = true;
+    return EventFinishResult::DeferredUntilTxComplete;
+}
+
+DeferredTxCompleteResult complete_deferred_response_tx(
+    DeferredResponseCompletion& completion,
+    size_t connection_index
+) {
+    if (!completion.tx_pending || completion.connection_index != connection_index) {
+        return DeferredTxCompleteResult::NoMatch;
+    }
+
+    const bool finish_requested = completion.event_finish_requested;
+    completion = DeferredResponseCompletion{};
+    if (finish_requested) {
+        return DeferredTxCompleteResult::FinishedEvent;
+    }
+    return DeferredTxCompleteResult::AwaitingEventFinish;
+}
+
 void ResponseLifecycle::reset() {
     state_ = ResponseState::Inactive;
     status_set_ = false;

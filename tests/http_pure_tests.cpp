@@ -1002,6 +1002,47 @@ TEST_CASE("TCP TX lifecycle models deferred final TX replay and failure") {
     CHECK(metrics::value(metrics::Counter::TcpTxLifecycleInvalidTransitionTotal) == invalid_before + 1);
 }
 
+TEST_CASE("HTTP event completion distinguishes submitted and deferred final TX") {
+    http_lifecycle::DeferredResponseCompletion immediate{};
+    CHECK(http_lifecycle::request_event_finish(immediate, 7) ==
+          http_lifecycle::EventFinishResult::Completed);
+
+    http_lifecycle::DeferredResponseCompletion deferred{};
+    http_lifecycle::begin_deferred_response_completion(deferred, 42, 3);
+    CHECK(http_lifecycle::request_event_finish(deferred, 42) ==
+          http_lifecycle::EventFinishResult::DeferredUntilTxComplete);
+    CHECK(deferred.tx_pending);
+    CHECK(deferred.event_finish_requested);
+    CHECK(http_lifecycle::request_event_finish(deferred, 42) ==
+          http_lifecycle::EventFinishResult::Rejected);
+}
+
+TEST_CASE("HTTP deferred final TX completion finishes event only after replay completion") {
+    http_lifecycle::DeferredResponseCompletion deferred{};
+    http_lifecycle::begin_deferred_response_completion(deferred, 9, 1);
+
+    CHECK(http_lifecycle::complete_deferred_response_tx(deferred, 2) ==
+          http_lifecycle::DeferredTxCompleteResult::NoMatch);
+    CHECK(deferred.tx_pending);
+
+    CHECK(http_lifecycle::request_event_finish(deferred, 9) ==
+          http_lifecycle::EventFinishResult::DeferredUntilTxComplete);
+    CHECK(http_lifecycle::complete_deferred_response_tx(deferred, 1) ==
+          http_lifecycle::DeferredTxCompleteResult::FinishedEvent);
+    CHECK_FALSE(deferred.tx_pending);
+}
+
+TEST_CASE("HTTP deferred final TX completion can beat EventPort finish") {
+    http_lifecycle::DeferredResponseCompletion deferred{};
+    http_lifecycle::begin_deferred_response_completion(deferred, 11, 0);
+
+    CHECK(http_lifecycle::complete_deferred_response_tx(deferred, 0) ==
+          http_lifecycle::DeferredTxCompleteResult::AwaitingEventFinish);
+    CHECK_FALSE(deferred.tx_pending);
+    CHECK(http_lifecycle::request_event_finish(deferred, 11) ==
+          http_lifecycle::EventFinishResult::Completed);
+}
+
 TEST_CASE("TCP non-SYN in Listen is dropped") {
     tcp_fsm::TcpConnection conn = tcp_connection(tcp_fsm::TcpConnectionState::Listen);
     tcp_fsm::TcpSegmentView ack = tcp_fsm_segment(

@@ -47,6 +47,7 @@ uint64_t active_event_id = 0;
 uint64_t completed_event_id = 0;
 bool event_finish_pending = false;
 http_lifecycle::ResponseLifecycle response_lifecycle{};
+http_lifecycle::DeferredResponseCompletion deferred_response_completion{};
 bool request_has_tcp_connection = false;
 size_t request_tcp_connection_index = static_cast<size_t>(-1);
 uint8_t network_response_buffer[NETWORK_RESPONSE_BUFFER_SIZE]{};
@@ -179,6 +180,7 @@ bool enqueue_request_line(const char* line, uint64_t size) {
     active_event_id = 0;
     completed_event_id = 0;
     event_finish_pending = false;
+    deferred_response_completion = http_lifecycle::DeferredResponseCompletion{};
     request_has_tcp_connection = false;
     request_tcp_connection_index = static_cast<size_t>(-1);
     reset_response_state();
@@ -467,6 +469,17 @@ uint64_t handle_event_finish(uint64_t event_id) {
         return moonshot::ERR_INVALID;
     }
 
+    const http_lifecycle::EventFinishResult finish_result =
+        http_lifecycle::request_event_finish(deferred_response_completion, event_id);
+    if (finish_result == http_lifecycle::EventFinishResult::Rejected) {
+        log_event_lifecycle_violation("event finish for deferred response already requested");
+        return moonshot::ERR_INVALID;
+    }
+    if (finish_result == http_lifecycle::EventFinishResult::DeferredUntilTxComplete) {
+        serial::write("EventPort finish deferred until HTTP response TX complete\n");
+        return moonshot::OK;
+    }
+
     event_finish_pending = false;
     completed_event_id = 0;
     serial::write("EventPort finished HTTP request event\n");
@@ -666,19 +679,32 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             log_lifecycle_violation("finish before status");
             return moonshot::ERR_INVALID;
         }
+        const uint64_t finished_event_id = active_event_id;
+        const size_t finished_connection_index = request_tcp_connection_index;
         if (request_has_tcp_connection) {
             finish_network_response();
             log_network_response_finish();
             if (network_response.overflow) {
                 serial::write("HTTP network response too large; not sending TCP response\n");
             } else {
-                const bool sent = virtio_net::send_tcp_http_response(
+                const virtio_net::TransmitResult sent = virtio_net::send_tcp_http_response(
                     request_tcp_connection_index,
                     network_response.data,
                     network_response.size
                 );
-                serial::write("HTTP network response TCP send ");
-                serial::write(sent ? "queued\n" : "failed\n");
+                if (sent == virtio_net::TransmitResult::Submitted) {
+                    serial::write("HTTP network response TCP send submitted\n");
+                } else if (sent == virtio_net::TransmitResult::Deferred) {
+                    http_lifecycle::begin_deferred_response_completion(
+                        deferred_response_completion,
+                        finished_event_id,
+                        finished_connection_index
+                    );
+                    serial::write("HTTP network response TCP send deferred\n");
+                    serial::write("HTTP response deferred; event remains pending\n");
+                } else {
+                    serial::write("HTTP network response TCP send failed\n");
+                }
             }
         }
         clear_request_object();
@@ -734,6 +760,24 @@ bool submit_tcp_request_line(const uint8_t* bytes, uint64_t size, size_t connect
     serial::write_hex(connection_index);
     serial::write("\n");
     return true;
+}
+
+void network_response_tx_completed(size_t connection_index) {
+    const http_lifecycle::DeferredTxCompleteResult completed =
+        http_lifecycle::complete_deferred_response_tx(deferred_response_completion, connection_index);
+    if (completed == http_lifecycle::DeferredTxCompleteResult::NoMatch) {
+        return;
+    }
+
+    if (completed == http_lifecycle::DeferredTxCompleteResult::FinishedEvent) {
+        event_finish_pending = false;
+        completed_event_id = 0;
+        serial::write("HTTP deferred response TX completed; finishing event\n");
+        serial::write("EventPort finished HTTP request event\n");
+        return;
+    }
+
+    serial::write("HTTP deferred response TX completed; event awaiting finish\n");
 }
 
 void init_synthetic_request() {
