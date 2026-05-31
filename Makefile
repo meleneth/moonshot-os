@@ -41,7 +41,7 @@ KERNEL_CXXFLAGS += -DMOONSHOT_SML_TEST -Ithird_party/sml/include
 KERNEL_EXTRA_DEPS += third_party/sml/include/boost/sml.hpp
 endif
 
-.PHONY: all iso run run-net-rx run-metrics run-uefi test clean check-limine
+.PHONY: all iso run run-net-rx probe-net run-metrics run-uefi test clean check-limine
 
 all: $(ISO)
 
@@ -126,6 +126,9 @@ run: $(ISO)
 
 run-net-rx:
 	$(MAKE) run QEMU_NETDEV=socket,id=net0,udp=127.0.0.1:5556,localaddr=127.0.0.1:5555
+
+probe-net:
+	scripts/probe-moonshot-net.py
 
 run-metrics:
 	scripts/moonshot_metrics_bridge.py

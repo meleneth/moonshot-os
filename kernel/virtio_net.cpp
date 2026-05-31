@@ -57,6 +57,8 @@ constexpr uint16_t MOONSHOT_TCP_LISTEN_PORT = 80;
 constexpr uint64_t ETH_FRAME_LOG_BUFFER_SIZE = 1536;
 constexpr uint64_t TCP_HTTP_REQUEST_LINE_BUFFER_SIZE = 256;
 constexpr uint8_t FALLBACK_MAC_BYTES[6] = {0x02, 0x4d, 0x53, 0x00, 0x00, 0x01};
+constexpr bool VERBOSE_RX_DIAGNOSTICS = false;
+constexpr uint64_t RX_SUMMARY_LOG_INTERVAL = 64;
 
 struct [[gnu::packed]] VirtqDesc {
     uint64_t addr;
@@ -274,11 +276,13 @@ void submit_rx_buffer(uint16_t desc_id) {
     rx.desc[desc_id].next = 0;
     rx.avail->ring[rx.avail->idx % rx.size] = desc_id;
     rx.avail->idx = static_cast<uint16_t>(rx.avail->idx + 1);
-    serial::write("virtio-net RX resubmit desc ");
-    serial::write_hex(desc_id);
-    serial::write(" avail_idx ");
-    serial::write_hex(rx.avail->idx);
-    serial::write(" notify pending\n");
+    if constexpr (VERBOSE_RX_DIAGNOSTICS) {
+        serial::write("virtio-net RX resubmit desc ");
+        serial::write_hex(desc_id);
+        serial::write(" avail_idx ");
+        serial::write_hex(rx.avail->idx);
+        serial::write(" notify pending\n");
+    }
 }
 
 bool setup_rx_buffers() {
@@ -324,18 +328,21 @@ ethernet::EthernetMac local_mac() {
 }
 
 void log_eth_summary(const uint8_t* frame, uint32_t len) {
-    serial::write("virtio-net RX frame len ");
-    serial::write_hex(len);
     ethernet::EthernetFrameView parsed{};
     const ethernet::ParseResult parse_result = ethernet::parse_ethernet_frame(frame, len, &parsed);
     if (parse_result == ethernet::ParseResult::Ok) {
         ++rx_debug.rx_ethernet_parse_ok_total;
-        serial::write(" dst ");
-        log_mac(parsed.dst);
-        serial::write(" src ");
-        log_mac(parsed.src);
-        serial::write(" ethertype ");
-        serial::write_hex(parsed.ethertype);
+        if constexpr (VERBOSE_RX_DIAGNOSTICS) {
+            serial::write("virtio-net RX frame len ");
+            serial::write_hex(len);
+            serial::write(" dst ");
+            log_mac(parsed.dst);
+            serial::write(" src ");
+            log_mac(parsed.src);
+            serial::write(" ethertype ");
+            serial::write_hex(parsed.ethertype);
+            serial::write("\n");
+        }
         if (parsed.ethertype == ethernet::ETHERTYPE_IPV4) {
             ++rx_debug.rx_ipv4_total;
         } else if (parsed.ethertype == ethernet::ETHERTYPE_ARP) {
@@ -343,10 +350,12 @@ void log_eth_summary(const uint8_t* frame, uint32_t len) {
         }
     } else {
         ++rx_debug.rx_ethernet_parse_error_total;
+        serial::write("virtio-net RX frame len ");
+        serial::write_hex(len);
         serial::write(" parse_error ");
         serial::write_hex(static_cast<uint64_t>(parse_result));
+        serial::write("\n");
     }
-    serial::write("\n");
 }
 
 bool bytes_match(const uint8_t* bytes, uint64_t size, const char* text) {
@@ -744,44 +753,50 @@ void poll_rx() {
         const VirtqUsedElem& used = rx.used->ring[rx.last_used_idx % rx.size];
         ++rx_debug.rx_completions_total;
         rx_debug.rx_bytes_total += used.len;
-        serial::write("virtio-net RX used completion desc ");
-        serial::write_hex(used.id);
-        serial::write(" len ");
-        serial::write_hex(used.len);
-        serial::write(" used_idx ");
-        serial::write_hex(rx.used->idx);
-        serial::write(" last_used ");
-        serial::write_hex(rx.last_used_idx);
-        serial::write("\n");
+        if constexpr (VERBOSE_RX_DIAGNOSTICS) {
+            serial::write("virtio-net RX used completion desc ");
+            serial::write_hex(used.id);
+            serial::write(" len ");
+            serial::write_hex(used.len);
+            serial::write(" used_idx ");
+            serial::write_hex(rx.used->idx);
+            serial::write(" last_used ");
+            serial::write_hex(rx.last_used_idx);
+            serial::write("\n");
+        }
         if (used.id < RX_BUFFER_COUNT && used.len >= sizeof(VirtioNetHdr)) {
             const uint8_t* buffer = net.rx_buffers[used.id].virt;
-            const auto* header = reinterpret_cast<const VirtioNetHdr*>(buffer);
-            serial::write("virtio-net RX header offset ");
-            serial::write_hex(sizeof(VirtioNetHdr));
-            serial::write(" frame_offset ");
-            serial::write_hex(sizeof(VirtioNetHdr));
-            serial::write(" frame_len ");
-            serial::write_hex(used.len - sizeof(VirtioNetHdr));
-            serial::write(" hdr flags ");
-            serial::write_hex(header->flags);
-            serial::write(" gso ");
-            serial::write_hex(header->gso_type);
-            serial::write(" hdr_len ");
-            serial::write_hex(header->hdr_len);
-            serial::write(" csum_start ");
-            serial::write_hex(header->csum_start);
-            serial::write(" csum_offset ");
-            serial::write_hex(header->csum_offset);
-            log_bytes32(buffer, used.len);
-            serial::write("\n");
+            if constexpr (VERBOSE_RX_DIAGNOSTICS) {
+                const auto* header = reinterpret_cast<const VirtioNetHdr*>(buffer);
+                serial::write("virtio-net RX header offset ");
+                serial::write_hex(sizeof(VirtioNetHdr));
+                serial::write(" frame_offset ");
+                serial::write_hex(sizeof(VirtioNetHdr));
+                serial::write(" frame_len ");
+                serial::write_hex(used.len - sizeof(VirtioNetHdr));
+                serial::write(" hdr flags ");
+                serial::write_hex(header->flags);
+                serial::write(" gso ");
+                serial::write_hex(header->gso_type);
+                serial::write(" hdr_len ");
+                serial::write_hex(header->hdr_len);
+                serial::write(" csum_start ");
+                serial::write_hex(header->csum_start);
+                serial::write(" csum_offset ");
+                serial::write_hex(header->csum_offset);
+                log_bytes32(buffer, used.len);
+                serial::write("\n");
+            }
             metrics::increment(metrics::Counter::VirtioRxFramesTotal);
             dispatch_rx_frame(buffer + sizeof(VirtioNetHdr), used.len - sizeof(VirtioNetHdr));
             submit_rx_buffer(static_cast<uint16_t>(used.id));
-            serial::write("virtio-net RX notify queue ");
-            serial::write_hex(QUEUE_RX);
-            serial::write(" after completion desc ");
-            serial::write_hex(used.id);
-            serial::write("\n");
+            if constexpr (VERBOSE_RX_DIAGNOSTICS) {
+                serial::write("virtio-net RX notify queue ");
+                serial::write_hex(QUEUE_RX);
+                serial::write(" after completion desc ");
+                serial::write_hex(used.id);
+                serial::write("\n");
+            }
             io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_RX);
         } else {
             serial::write("virtio-net RX unexpected desc ");
@@ -795,7 +810,10 @@ void poll_rx() {
             serial::write("virtio-net RX resubmit skipped invalid completion\n");
         }
         rx.last_used_idx = static_cast<uint16_t>(rx.last_used_idx + 1);
-        log_rx_debug_summary();
+        if (rx_debug.rx_completions_total % RX_SUMMARY_LOG_INTERVAL == 0 ||
+            rx_debug.rx_ethernet_parse_error_total != 0) {
+            log_rx_debug_summary();
+        }
     }
 
     poll_tx_complete();

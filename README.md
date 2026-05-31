@@ -33,7 +33,8 @@ Moonshot currently supports:
 * event-driven invocation delivery
 * invocation suspension and resumption
 * kernel timer events
-* virtio-net ingress and egress
+* virtio-net ingress and egress through QEMU socket networking
+* minimal Ethernet/ARP/IPv4/TCP dispatch for HTTP request/response flow
 * custom Ethernet protocol experimentation
 * Prometheus/Grafana metrics export through a host bridge
 * hosted Catch2 coverage for kernel policy logic
@@ -101,6 +102,12 @@ Network ingress test:
 make run-net-rx
 ```
 
+In another terminal, run the protocol probe against the QEMU socket-netdev path:
+
+```bash
+make probe-net
+```
+
 Metrics bridge:
 
 ```bash
@@ -148,6 +155,44 @@ Serial output is wired to stdio.
 
 ---
 
+# Current Network Milestone
+
+Moonshot's current network path is intentionally small but can complete a single in-order HTTP request/response exchange over TCP:
+
+```text
+QEMU socket-netdev UDP frame
+→ virtio-net RX
+→ Ethernet dispatch
+→ ARP / IPv4 / TCP endpoint
+→ HTTP request event
+→ resident initial_web_response service
+→ response_finish
+→ TCP payload frame
+→ virtio-net TX
+```
+
+Confirmed behavior:
+
+* ARP request for `10.0.2.15` returns an ARP reply from the Moonshot MAC.
+* TCP SYN to `10.0.2.15:80` returns a valid SYN-ACK.
+* Final ACK transitions the endpoint to `Established`.
+* In-order HTTP GET payload is ACKed and delivered into the existing HTTP event path.
+* The resident `initial_web_response` service emits a response containing `HTTP/1.1 200 OK`, `host=moonshot`, and `path=/`.
+* The kernel sends that response as one TCP payload segment on the same connection.
+* The probe validates IPv4/TCP checksums and ACKs the response payload.
+
+Current deliberate limitations:
+
+* one small in-order request payload
+* one bounded response segment
+* no retransmission
+* no out-of-order queue
+* no congestion control
+* no FIN/close handling
+* no DHCP/DNS/gateway routing in this path
+
+---
+
 # Repository Shape
 
 ```text
@@ -182,7 +227,7 @@ Current limitations:
 * no strong isolation boundary
 * no SMP scheduler
 * no persistent storage subsystem
-* no TCP/IP stack
+* no complete TCP/IP stack
 * no capability persistence
 * no security hardening
 * no production readiness
