@@ -1,0 +1,72 @@
+#pragma once
+
+#include "arp.hpp"
+#include "ethernet.hpp"
+#include "ipv4_route.hpp"
+#include "tcp_endpoint.hpp"
+#include "udp_endpoint.hpp"
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace net_dispatch {
+
+constexpr size_t MAX_NET_ACTIONS = 8;
+constexpr size_t MAX_NET_FRAMES = 4;
+constexpr uint32_t NET_FRAME_BUFFER_SIZE = 1536;
+constexpr size_t NET_NO_FRAME_INDEX = static_cast<size_t>(-1);
+
+struct NetStack {
+    ethernet::EthernetMac local_mac;
+    ipv4_route::Ipv4Address local_ip;
+    arp::ArpCache arp_cache;
+    tcp_endpoint::TcpEndpoint tcp_endpoint;
+    udp_endpoint::UdpEndpoint udp_endpoint;
+};
+
+enum class NetActionKind {
+    TransmitFrame,
+    PublishTcpAccepted,
+    PublishTcpReadable,
+    PublishTcpClosedByPeer,
+    PublishUdpReadable,
+    ObserveTransition,
+    Drop,
+};
+
+struct NetAction {
+    NetActionKind kind;
+    size_t frame_index;
+    uint32_t frame_size;
+    tcp_fsm::TcpActionKind tcp_kind;
+    tcp_fsm::TcpConnectionState from;
+    tcp_fsm::TcpConnectionState to;
+    size_t connection_index;
+    size_t listener_index;
+};
+
+struct NetFrame {
+    uint8_t bytes[NET_FRAME_BUFFER_SIZE];
+    uint32_t size;
+};
+
+struct NetDispatchResult {
+    NetAction actions[MAX_NET_ACTIONS];
+    size_t action_count;
+    NetFrame frames[MAX_NET_FRAMES];
+    size_t frame_count;
+};
+
+NetStack make_stack(
+    ethernet::EthernetMac local_mac,
+    ipv4_route::Ipv4Address local_ip,
+    uint16_t tcp_listen_port
+);
+
+NetDispatchResult net_receive_ethernet_frame(
+    NetStack& stack,
+    const uint8_t* frame,
+    uint32_t frame_size
+);
+
+} // namespace net_dispatch

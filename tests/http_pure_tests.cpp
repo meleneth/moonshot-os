@@ -9,6 +9,7 @@
 #include "http_parse.hpp"
 #include "ipv4_route.hpp"
 #include "metrics.hpp"
+#include "net_dispatch.hpp"
 #include "ring_buffer.hpp"
 #include "tcp_endpoint.hpp"
 #include "tcp_fsm.hpp"
@@ -114,6 +115,64 @@ void write_be32(uint8_t* bytes, uint32_t value) {
     bytes[1] = static_cast<uint8_t>(value >> 16);
     bytes[2] = static_cast<uint8_t>(value >> 8);
     bytes[3] = static_cast<uint8_t>(value);
+}
+
+size_t first_transmit_action(const net_dispatch::NetDispatchResult& result) {
+    for (size_t i = 0; i < result.action_count; ++i) {
+        if (result.actions[i].kind == net_dispatch::NetActionKind::TransmitFrame) {
+            return i;
+        }
+    }
+    return static_cast<size_t>(-1);
+}
+
+std::array<uint8_t, 64> inbound_tcp_syn_frame(
+    ethernet::EthernetMac remote_mac,
+    ethernet::EthernetMac local_mac,
+    ipv4_route::Ipv4Address remote_ip,
+    ipv4_route::Ipv4Address local_ip
+) {
+    std::array<uint8_t, 64> frame{};
+    uint8_t tcp_bytes[tcp_segment::TCP_MIN_HEADER_SIZE]{};
+    const tcp_segment::BuildRequest syn{
+        .src_port = 49152,
+        .dst_port = 80,
+        .seq = tcp_fsm::TcpSeq{.value = 100},
+        .ack = tcp_fsm::TcpSeq{.value = 0},
+        .flags = tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = false, .urg = false},
+        .window = 4096,
+        .checksum = 0,
+        .urgent_pointer = 0,
+        .options = nullptr,
+        .options_length = 0,
+        .payload = nullptr,
+        .payload_length = 0,
+    };
+    const tcp_segment::BuildOutput tcp = tcp_segment::build_segment(syn, tcp_bytes, sizeof(tcp_bytes));
+    REQUIRE(tcp.result == tcp_segment::BuildResult::Ok);
+
+    uint8_t ipv4[ipv4_route::IPV4_MIN_HEADER_SIZE + tcp_segment::TCP_MIN_HEADER_SIZE]{};
+    ipv4[0] = 0x45;
+    write_be16(ipv4 + 2, sizeof(ipv4));
+    ipv4[8] = 64;
+    ipv4[9] = ipv4_route::IPV4_PROTOCOL_TCP;
+    write_be32(ipv4 + 12, remote_ip.value);
+    write_be32(ipv4 + 16, local_ip.value);
+    for (size_t i = 0; i < tcp.size; ++i) {
+        ipv4[ipv4_route::IPV4_MIN_HEADER_SIZE + i] = tcp_bytes[i];
+    }
+
+    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
+        local_mac,
+        remote_mac,
+        ethernet::ETHERTYPE_IPV4,
+        ipv4,
+        sizeof(ipv4),
+        frame.data(),
+        frame.size()
+    );
+    REQUIRE(built.result == ethernet::BuildResult::Ok);
+    return frame;
 }
 
 std::array<uint8_t, 280> dhcp_reply_packet(
@@ -1810,18 +1869,14 @@ TEST_CASE("ARP request not targeting local IP produces no reply") {
     CHECK(received.arp_payload_size == 0);
 }
 
-TEST_CASE("Outbound IPv4 with unresolved MAC produces ARP request Ethernet frame") {
+TEST_CASE("Pure ARP request Ethernet builder does not mutate ARP cache") {
     arp::ArpCache cache{};
-    const uint8_t ipv4_packet[] = {0x45, 0, 0, 0x14};
     uint8_t frame[64]{};
 
-    const arp::OutboundEthernetOutput out = arp::build_direct_ipv4_ethernet_intent(
-        cache,
+    const arp::OutboundEthernetOutput out = arp::build_arp_request_ethernet_frame(
         mac(0x02, 0x4d, 0x53, 0, 0, 1),
         ipv4_route::ipv4_addr(10, 0, 2, 15),
         ipv4_route::ipv4_addr(10, 0, 2, 2),
-        ipv4_packet,
-        sizeof(ipv4_packet),
         frame,
         sizeof(frame)
     );
@@ -1836,24 +1891,34 @@ TEST_CASE("Outbound IPv4 with unresolved MAC produces ARP request Ethernet frame
     REQUIRE(arp::parse_arp_ipv4_packet(parsed.payload, parsed.payload_length, &packet) == arp::ParseResult::Ok);
     CHECK(packet.opcode == arp::ARP_OPCODE_REQUEST);
     CHECK(ipv4_route::addr_eq(packet.target_ip, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+    for (const arp::ArpCacheEntry& entry : cache.entries) {
+        CHECK(entry.state == arp::ArpCacheEntryState::Empty);
+    }
 }
 
-TEST_CASE("Outbound IPv4 with resolved MAC produces IPv4 Ethernet frame") {
+TEST_CASE("ARP cache resolve explicitly creates pending entry") {
     arp::ArpCache cache{};
-    cache.entries[0] = arp::ArpCacheEntry{
-        .ip = ipv4_route::ipv4_addr(10, 0, 2, 2),
-        .mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
-        .state = arp::ArpCacheEntryState::Resolved,
-        .age_ticks = 0,
-    };
-    const uint8_t ipv4_packet[] = {0x45, 0, 0, 0x14};
-    uint8_t frame[64]{};
 
-    const arp::OutboundEthernetOutput out = arp::build_direct_ipv4_ethernet_intent(
+    const arp::ArpResolutionResult resolved = arp::arp_cache_resolve_ipv4(
         cache,
         mac(0x02, 0x4d, 0x53, 0, 0, 1),
         ipv4_route::ipv4_addr(10, 0, 2, 15),
-        ipv4_route::ipv4_addr(10, 0, 2, 2),
+        ipv4_route::ipv4_addr(10, 0, 2, 2)
+    );
+
+    REQUIRE(resolved.kind == arp::ArpResolutionKind::ArpRequest);
+    CHECK(cache.entries[0].state == arp::ArpCacheEntryState::Pending);
+    CHECK(ipv4_route::addr_eq(cache.entries[0].ip, ipv4_route::ipv4_addr(10, 0, 2, 2)));
+}
+
+TEST_CASE("Pure IPv4 Ethernet builder does not mutate ARP cache") {
+    arp::ArpCache cache{};
+    const uint8_t ipv4_packet[] = {0x45, 0, 0, 0x14};
+    uint8_t frame[64]{};
+
+    const arp::OutboundEthernetOutput out = arp::build_ipv4_ethernet_frame(
+        mac(0x02, 0x4d, 0x53, 0, 0, 1),
+        mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
         ipv4_packet,
         sizeof(ipv4_packet),
         frame,
@@ -1864,9 +1929,124 @@ TEST_CASE("Outbound IPv4 with resolved MAC produces IPv4 Ethernet frame") {
     REQUIRE(out.kind == arp::OutboundEthernetKind::Ipv4Frame);
     ethernet::EthernetFrameView parsed{};
     REQUIRE(ethernet::parse_ethernet_frame(frame, out.size, &parsed) == ethernet::ParseResult::Ok);
-    CHECK(ethernet::mac_eq(parsed.dst, cache.entries[0].mac));
+    CHECK(ethernet::mac_eq(parsed.dst, mac(0x52, 0x54, 0, 0x12, 0x34, 0x56)));
     CHECK(parsed.ethertype == ethernet::ETHERTYPE_IPV4);
     REQUIRE(parsed.payload_length == sizeof(ipv4_packet));
     CHECK(parsed.payload[0] == 0x45);
     CHECK(parsed.payload[3] == 0x14);
+    for (const arp::ArpCacheEntry& entry : cache.entries) {
+        CHECK(entry.state == arp::ArpCacheEntryState::Empty);
+    }
+}
+
+TEST_CASE("Net dispatch ARP request for local IP returns ARP reply frame") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    uint8_t arp_payload[arp::ARP_IPV4_PACKET_SIZE]{};
+    REQUIRE(arp::build_arp_ipv4_request(remote_mac, remote_ip, local_ip, arp_payload, sizeof(arp_payload)).result ==
+            arp::BuildResult::Ok);
+    uint8_t frame[64]{};
+    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
+        local_mac,
+        remote_mac,
+        ethernet::ETHERTYPE_ARP,
+        arp_payload,
+        sizeof(arp_payload),
+        frame,
+        sizeof(frame)
+    );
+    REQUIRE(built.result == ethernet::BuildResult::Ok);
+
+    const net_dispatch::NetDispatchResult result =
+        net_dispatch::net_receive_ethernet_frame(stack, frame, static_cast<uint32_t>(built.size));
+
+    const size_t action = first_transmit_action(result);
+    REQUIRE(action != static_cast<size_t>(-1));
+    const net_dispatch::NetAction& tx = result.actions[action];
+    REQUIRE(tx.frame_index < result.frame_count);
+    ethernet::EthernetFrameView reply_frame{};
+    REQUIRE(ethernet::parse_ethernet_frame(
+                result.frames[tx.frame_index].bytes,
+                tx.frame_size,
+                &reply_frame
+            ) == ethernet::ParseResult::Ok);
+    CHECK(ethernet::mac_eq(reply_frame.dst, remote_mac));
+    CHECK(reply_frame.ethertype == ethernet::ETHERTYPE_ARP);
+    arp::ArpIpv4Packet reply{};
+    REQUIRE(arp::parse_arp_ipv4_packet(reply_frame.payload, reply_frame.payload_length, &reply) == arp::ParseResult::Ok);
+    CHECK(reply.opcode == arp::ARP_OPCODE_REPLY);
+    CHECK(ipv4_route::addr_eq(reply.sender_ip, local_ip));
+    CHECK(ipv4_route::addr_eq(reply.target_ip, remote_ip));
+}
+
+TEST_CASE("Net dispatch TCP SYN with missing ARP returns ARP request frame") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    const std::array<uint8_t, 64> frame = inbound_tcp_syn_frame(remote_mac, local_mac, remote_ip, local_ip);
+
+    const net_dispatch::NetDispatchResult result =
+        net_dispatch::net_receive_ethernet_frame(stack, frame.data(), frame.size());
+
+    CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::SynReceived);
+    CHECK(stack.arp_cache.entries[0].state == arp::ArpCacheEntryState::Pending);
+    const size_t action = first_transmit_action(result);
+    REQUIRE(action != static_cast<size_t>(-1));
+    const net_dispatch::NetAction& tx = result.actions[action];
+    ethernet::EthernetFrameView request_frame{};
+    REQUIRE(ethernet::parse_ethernet_frame(
+                result.frames[tx.frame_index].bytes,
+                tx.frame_size,
+                &request_frame
+            ) == ethernet::ParseResult::Ok);
+    CHECK(ethernet::mac_eq(request_frame.dst, ethernet::ETHERNET_BROADCAST_MAC));
+    CHECK(request_frame.ethertype == ethernet::ETHERTYPE_ARP);
+    arp::ArpIpv4Packet request{};
+    REQUIRE(arp::parse_arp_ipv4_packet(request_frame.payload, request_frame.payload_length, &request) == arp::ParseResult::Ok);
+    CHECK(request.opcode == arp::ARP_OPCODE_REQUEST);
+    CHECK(ipv4_route::addr_eq(request.target_ip, remote_ip));
+}
+
+TEST_CASE("Net dispatch TCP SYN with resolved ARP returns IPv4 TCP SYN-ACK frame") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const ethernet::EthernetMac local_mac = mac(0x02, 0x4d, 0x53, 0, 0, 1);
+    const ethernet::EthernetMac remote_mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56);
+    net_dispatch::NetStack stack = net_dispatch::make_stack(local_mac, local_ip, 80);
+    stack.arp_cache.entries[0] = arp::ArpCacheEntry{
+        .ip = remote_ip,
+        .mac = remote_mac,
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+    const std::array<uint8_t, 64> frame = inbound_tcp_syn_frame(remote_mac, local_mac, remote_ip, local_ip);
+
+    const net_dispatch::NetDispatchResult result =
+        net_dispatch::net_receive_ethernet_frame(stack, frame.data(), frame.size());
+
+    const size_t action = first_transmit_action(result);
+    REQUIRE(action != static_cast<size_t>(-1));
+    const net_dispatch::NetAction& tx = result.actions[action];
+    ethernet::EthernetFrameView response_frame{};
+    REQUIRE(ethernet::parse_ethernet_frame(
+                result.frames[tx.frame_index].bytes,
+                tx.frame_size,
+                &response_frame
+            ) == ethernet::ParseResult::Ok);
+    CHECK(ethernet::mac_eq(response_frame.dst, remote_mac));
+    CHECK(response_frame.ethertype == ethernet::ETHERTYPE_IPV4);
+    ipv4_route::Ipv4PacketView ipv4{};
+    REQUIRE(ipv4_route::parse_packet(response_frame.payload, response_frame.payload_length, &ipv4) ==
+            ipv4_route::ParseResult::Ok);
+    tcp_segment::ParsedSegment tcp{};
+    REQUIRE(tcp_segment::parse_segment(ipv4.payload, ipv4.payload_length, &tcp) == tcp_segment::ParseResult::Ok);
+    CHECK(tcp.view.flags.syn);
+    CHECK(tcp.view.flags.ack);
+    CHECK(tcp.view.seq.value == 0x1000);
+    CHECK(tcp.view.ack.value == 101);
 }

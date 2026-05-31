@@ -1,16 +1,14 @@
 #include "virtio_net.hpp"
 
 #include "arch/x86_64.hpp"
-#include "arp.hpp"
 #include "ethernet.hpp"
 #include "http.hpp"
 #include "ipv4_route.hpp"
 #include "metrics.hpp"
 #include "mm/physical_allocator.hpp"
+#include "net_dispatch.hpp"
 #include "pci.hpp"
 #include "serial.hpp"
-#include "tcp_endpoint.hpp"
-#include "tcp_segment.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -55,7 +53,6 @@ constexpr uint16_t MOONSHOT_METRICS_REQUEST_ETHERTYPE = 0x88b8;
 constexpr uint64_t PAGE_SIZE = 4096;
 constexpr ipv4_route::Ipv4Address MOONSHOT_IPV4_ADDRESS = ipv4_route::ipv4_addr(10, 0, 2, 15);
 constexpr uint16_t MOONSHOT_TCP_LISTEN_PORT = 80;
-constexpr uint64_t TCP_PACKET_LOG_BUFFER_SIZE = 1536;
 constexpr uint64_t ETH_FRAME_LOG_BUFFER_SIZE = 1536;
 constexpr uint8_t FALLBACK_MAC_BYTES[6] = {0x02, 0x4d, 0x53, 0x00, 0x00, 0x01};
 
@@ -123,12 +120,7 @@ struct DriverState {
 };
 
 DriverState net;
-tcp_endpoint::TcpEndpoint tcp_endpoint_state{
-    .local_ip = MOONSHOT_IPV4_ADDRESS,
-    .listen_port = MOONSHOT_TCP_LISTEN_PORT,
-    .slots = {},
-};
-arp::ArpCache arp_cache_state{};
+net_dispatch::NetStack net_stack{};
 
 uint64_t align_up(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -289,181 +281,14 @@ void log_eth_summary(const uint8_t* frame, uint32_t len) {
     serial::write("\n");
 }
 
-void log_ipv4_addr(ipv4_route::Ipv4Address addr) {
-    serial::write_hex((addr.value >> 24) & 0xff);
-    serial::write(".");
-    serial::write_hex((addr.value >> 16) & 0xff);
-    serial::write(".");
-    serial::write_hex((addr.value >> 8) & 0xff);
-    serial::write(".");
-    serial::write_hex(addr.value & 0xff);
-}
-
-void log_tcp_flags(tcp_fsm::TcpFlags flags) {
-    if (flags.syn) serial::write(" SYN");
-    if (flags.ack) serial::write(" ACK");
-    if (flags.rst) serial::write(" RST");
-    if (flags.fin) serial::write(" FIN");
-    if (flags.psh) serial::write(" PSH");
-}
-
-void log_tcp_endpoint_result(const tcp_endpoint::TcpEndpointResult& result) {
-    serial::write("tcp endpoint result ");
-    serial::write_hex(static_cast<uint64_t>(result.kind));
-    serial::write(" conn ");
-    serial::write_hex(result.connection_index);
-    serial::write("\n");
-
-    for (size_t i = 0; i < result.outbound_count; ++i) {
-        const tcp_endpoint::TcpOutboundIntent& intent = result.outbound[i];
-        serial::write("tcp outbound intent ");
-        log_ipv4_addr(intent.local_ip);
-        serial::write(":");
-        serial::write_hex(intent.local_port);
-        serial::write(" -> ");
-        log_ipv4_addr(intent.remote_ip);
-        serial::write(":");
-        serial::write_hex(intent.remote_port);
-        serial::write(" seq ");
-        serial::write_hex(intent.seq.value);
-        serial::write(" ack ");
-        serial::write_hex(intent.ack.value);
-        log_tcp_flags(intent.flags);
-        serial::write("\n");
-
-        uint8_t packet[TCP_PACKET_LOG_BUFFER_SIZE]{};
-        const tcp_endpoint::PacketBuildOutput built =
-            tcp_endpoint::build_ipv4_tcp_packet(intent, packet, sizeof(packet));
-        serial::write("tcp ipv4 packet build ");
-        serial::write_hex(static_cast<uint64_t>(built.result));
-        serial::write(" size ");
-        serial::write_hex(built.size);
-        serial::write("\n");
-        if (built.result != tcp_endpoint::PacketBuildResult::Ok) {
-            continue;
-        }
-
-        uint8_t frame[ETH_FRAME_LOG_BUFFER_SIZE]{};
-        const arp::OutboundEthernetOutput outbound = arp::build_direct_ipv4_ethernet_intent(
-            arp_cache_state,
-            local_mac(),
-            intent.local_ip,
-            intent.remote_ip,
-            packet,
-            built.size,
-            frame,
-            sizeof(frame)
-        );
-        serial::write("tcp ethernet intent ");
-        serial::write_hex(static_cast<uint64_t>(outbound.kind));
-        serial::write(" result ");
-        serial::write_hex(static_cast<uint64_t>(outbound.result));
-        serial::write(" size ");
-        serial::write_hex(outbound.size);
-        serial::write("\n");
-        if (outbound.result == arp::OutboundEthernetResult::Ok && outbound.size > 0) {
-            send_ethernet_frame(frame, static_cast<uint32_t>(outbound.size));
+void transmit_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
+    for (size_t i = 0; i < result.action_count; ++i) {
+        const net_dispatch::NetAction& action = result.actions[i];
+        if (action.kind == net_dispatch::NetActionKind::TransmitFrame &&
+            action.frame_index < result.frame_count) {
+            send_ethernet_frame(result.frames[action.frame_index].bytes, action.frame_size);
         }
     }
-
-    for (size_t i = 0; i < result.event_count; ++i) {
-        const tcp_endpoint::TcpEventIntent& event = result.events[i];
-        serial::write("tcp event intent ");
-        serial::write_hex(static_cast<uint64_t>(event.kind));
-        serial::write(" from ");
-        serial::write_hex(static_cast<uint64_t>(event.from));
-        serial::write(" to ");
-        serial::write_hex(static_cast<uint64_t>(event.to));
-        serial::write(" conn ");
-        serial::write_hex(event.connection_index);
-        serial::write("\n");
-    }
-}
-
-void dispatch_arp_packet(const ethernet::EthernetFrameView& frame) {
-    arp::ArpIpv4Packet packet{};
-    const arp::ParseResult parsed = arp::parse_arp_ipv4_packet(frame.payload, frame.payload_length, &packet);
-    if (parsed != arp::ParseResult::Ok) {
-        serial::write("arp parse drop ");
-        serial::write_hex(static_cast<uint64_t>(parsed));
-        serial::write("\n");
-        return;
-    }
-
-    serial::write("arp packet opcode ");
-    serial::write_hex(packet.opcode);
-    serial::write(" sender ");
-    log_ipv4_addr(packet.sender_ip);
-    serial::write(" target ");
-    log_ipv4_addr(packet.target_ip);
-    serial::write("\n");
-
-    const arp::ArpReceiveResult received =
-        arp::arp_cache_receive_packet(arp_cache_state, packet, local_mac(), MOONSHOT_IPV4_ADDRESS);
-    if (received.kind != arp::ArpReceiveKind::Reply) {
-        return;
-    }
-
-    uint8_t frame_bytes[ETH_FRAME_LOG_BUFFER_SIZE]{};
-    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
-        packet.sender_mac,
-        local_mac(),
-        ethernet::ETHERTYPE_ARP,
-        received.arp_payload,
-        received.arp_payload_size,
-        frame_bytes,
-        sizeof(frame_bytes)
-    );
-    serial::write("arp reply ethernet frame build ");
-    serial::write_hex(static_cast<uint64_t>(built.result));
-    serial::write(" size ");
-    serial::write_hex(built.size);
-    serial::write("\n");
-    if (built.result == ethernet::BuildResult::Ok) {
-        send_ethernet_frame(frame_bytes, static_cast<uint32_t>(built.size));
-    }
-}
-
-void dispatch_ipv4_packet(const uint8_t* packet, uint64_t size) {
-    const ipv4_route::RouteConfig config{
-        .local_address = MOONSHOT_IPV4_ADDRESS,
-        .accept_limited_broadcast = true,
-    };
-    const ipv4_route::RouteResult route = ipv4_route::route_packet(config, packet, size);
-    if (route.action != ipv4_route::RouteActionKind::DeliverTcp) {
-        serial::write("ipv4 route drop reason ");
-        serial::write_hex(static_cast<uint64_t>(route.drop_reason));
-        serial::write(" parse ");
-        serial::write_hex(static_cast<uint64_t>(route.parse_result));
-        serial::write("\n");
-        return;
-    }
-
-    tcp_segment::ParsedSegment tcp{};
-    const tcp_segment::ParseResult parsed =
-        tcp_segment::parse_segment(route.packet.payload, route.packet.payload_length, &tcp);
-    if (parsed != tcp_segment::ParseResult::Ok) {
-        serial::write("ipv4 TCP parse failed ");
-        serial::write_hex(static_cast<uint64_t>(parsed));
-        serial::write("\n");
-        return;
-    }
-
-    serial::write("ipv4 TCP ");
-    log_ipv4_addr(route.packet.src);
-    serial::write(":");
-    serial::write_hex(tcp.view.src_port);
-    serial::write(" -> ");
-    log_ipv4_addr(route.packet.dst);
-    serial::write(":");
-    serial::write_hex(tcp.view.dst_port);
-    serial::write(" payload ");
-    serial::write_hex(tcp.view.payload_length);
-    serial::write("\n");
-
-    const tcp_endpoint::TcpEndpointResult endpoint_result =
-        tcp_endpoint::tcp_endpoint_receive(tcp_endpoint_state, route.packet, tcp.view);
-    log_tcp_endpoint_result(endpoint_result);
 }
 
 void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
@@ -484,16 +309,16 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
     }
 
     if (ethertype == ethernet::ETHERTYPE_ARP) {
-        dispatch_arp_packet(parsed);
+        const net_dispatch::NetDispatchResult result =
+            net_dispatch::net_receive_ethernet_frame(net_stack, frame, len);
+        transmit_net_dispatch_result(result);
         return;
     }
 
     if (ethertype == ethernet::ETHERTYPE_IPV4) {
-        dispatch_ipv4_packet(parsed.payload, parsed.payload_length);
-        return;
-    }
-
-    if (ethertype != MOONSHOT_HTTP_ETHERTYPE) {
+        const net_dispatch::NetDispatchResult result =
+            net_dispatch::net_receive_ethernet_frame(net_stack, frame, len);
+        transmit_net_dispatch_result(result);
         return;
     }
 
@@ -665,6 +490,8 @@ void init() {
         io_write8(VIRTIO_DEVICE_STATUS, STATUS_FAILED);
         return;
     }
+
+    net_stack = net_dispatch::make_stack(local_mac(), MOONSHOT_IPV4_ADDRESS, MOONSHOT_TCP_LISTEN_PORT);
 
     io_write8(VIRTIO_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
     net.ready = true;

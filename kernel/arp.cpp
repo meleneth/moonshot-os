@@ -245,11 +245,9 @@ ArpReceiveResult arp_cache_receive_packet(
     return result;
 }
 
-OutboundEthernetOutput build_direct_ipv4_ethernet_intent(
-    ArpCache& cache,
+OutboundEthernetOutput build_ipv4_ethernet_frame(
     ethernet::EthernetMac local_mac,
-    ipv4_route::Ipv4Address local_ip,
-    ipv4_route::Ipv4Address target_ip,
+    ethernet::EthernetMac destination_mac,
     const uint8_t* ipv4_packet,
     uint64_t ipv4_packet_size,
     uint8_t* output,
@@ -269,60 +267,93 @@ OutboundEthernetOutput build_direct_ipv4_ethernet_intent(
         };
     }
 
-    const ArpResolutionResult resolved = arp_cache_resolve_ipv4(cache, local_mac, local_ip, target_ip);
-    if (resolved.kind == ArpResolutionKind::Resolved) {
-        const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
-            resolved.destination_mac,
-            local_mac,
-            ethernet::ETHERTYPE_IPV4,
-            ipv4_packet,
-            ipv4_packet_size,
-            output,
-            output_capacity
-        );
-        if (built.result != ethernet::BuildResult::Ok) {
-            return OutboundEthernetOutput{
-                .kind = OutboundEthernetKind::Drop,
-                .result = OutboundEthernetResult::BufferTooSmall,
-                .size = 0,
-            };
-        }
-        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Ipv4Frame, .result = OutboundEthernetResult::Ok, .size = built.size};
-    }
-
-    if (resolved.kind == ArpResolutionKind::ArpRequest) {
-        const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
-            ethernet::ETHERNET_BROADCAST_MAC,
-            local_mac,
-            ethernet::ETHERTYPE_ARP,
-            resolved.arp_payload,
-            resolved.arp_payload_size,
-            output,
-            output_capacity
-        );
-        if (built.result != ethernet::BuildResult::Ok) {
-            return OutboundEthernetOutput{
-                .kind = OutboundEthernetKind::Drop,
-                .result = OutboundEthernetResult::BufferTooSmall,
-                .size = 0,
-            };
-        }
+    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
+        destination_mac,
+        local_mac,
+        ethernet::ETHERTYPE_IPV4,
+        ipv4_packet,
+        ipv4_packet_size,
+        output,
+        output_capacity
+    );
+    if (built.result != ethernet::BuildResult::Ok) {
         return OutboundEthernetOutput{
-            .kind = OutboundEthernetKind::ArpRequestFrame,
-            .result = OutboundEthernetResult::Ok,
-            .size = built.size,
+            .kind = OutboundEthernetKind::Drop,
+            .result = OutboundEthernetResult::BufferTooSmall,
+            .size = 0,
         };
     }
 
-    if (resolved.kind == ArpResolutionKind::Pending) {
-        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Pending, .result = OutboundEthernetResult::Ok, .size = 0};
+    return OutboundEthernetOutput{.kind = OutboundEthernetKind::Ipv4Frame, .result = OutboundEthernetResult::Ok, .size = built.size};
+}
+
+OutboundEthernetOutput build_arp_request_ethernet_frame(
+    ethernet::EthernetMac local_mac,
+    ipv4_route::Ipv4Address local_ip,
+    ipv4_route::Ipv4Address target_ip,
+    uint8_t* output,
+    uint64_t output_capacity
+) {
+    if (output == nullptr) {
+        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Drop, .result = OutboundEthernetResult::NullOutput, .size = 0};
     }
 
-    if (resolved.kind == ArpResolutionKind::CacheFull) {
-        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Drop, .result = OutboundEthernetResult::CacheFull, .size = 0};
+    uint8_t arp_payload[ARP_IPV4_PACKET_SIZE]{};
+    const BuildOutput arp_packet =
+        build_arp_ipv4_request(local_mac, local_ip, target_ip, arp_payload, sizeof(arp_payload));
+    if (arp_packet.result != BuildResult::Ok) {
+        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Drop, .result = OutboundEthernetResult::BuildError, .size = 0};
     }
 
-    return OutboundEthernetOutput{.kind = OutboundEthernetKind::Drop, .result = OutboundEthernetResult::BuildError, .size = 0};
+    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
+        ethernet::ETHERNET_BROADCAST_MAC,
+        local_mac,
+        ethernet::ETHERTYPE_ARP,
+        arp_payload,
+        arp_packet.size,
+        output,
+        output_capacity
+    );
+    if (built.result != ethernet::BuildResult::Ok) {
+        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Drop, .result = OutboundEthernetResult::BufferTooSmall, .size = 0};
+    }
+
+    return OutboundEthernetOutput{.kind = OutboundEthernetKind::ArpRequestFrame, .result = OutboundEthernetResult::Ok, .size = built.size};
+}
+
+OutboundEthernetOutput build_arp_reply_ethernet_frame(
+    ethernet::EthernetMac local_mac,
+    ipv4_route::Ipv4Address local_ip,
+    ethernet::EthernetMac requester_mac,
+    ipv4_route::Ipv4Address requester_ip,
+    uint8_t* output,
+    uint64_t output_capacity
+) {
+    if (output == nullptr) {
+        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Drop, .result = OutboundEthernetResult::NullOutput, .size = 0};
+    }
+
+    uint8_t arp_payload[ARP_IPV4_PACKET_SIZE]{};
+    const BuildOutput arp_packet =
+        build_arp_ipv4_reply(local_mac, local_ip, requester_mac, requester_ip, arp_payload, sizeof(arp_payload));
+    if (arp_packet.result != BuildResult::Ok) {
+        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Drop, .result = OutboundEthernetResult::BuildError, .size = 0};
+    }
+
+    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
+        requester_mac,
+        local_mac,
+        ethernet::ETHERTYPE_ARP,
+        arp_payload,
+        arp_packet.size,
+        output,
+        output_capacity
+    );
+    if (built.result != ethernet::BuildResult::Ok) {
+        return OutboundEthernetOutput{.kind = OutboundEthernetKind::Drop, .result = OutboundEthernetResult::BufferTooSmall, .size = 0};
+    }
+
+    return OutboundEthernetOutput{.kind = OutboundEthernetKind::ArpReplyFrame, .result = OutboundEthernetResult::Ok, .size = built.size};
 }
 
 } // namespace arp

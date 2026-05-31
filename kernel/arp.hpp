@@ -129,6 +129,7 @@ ArpReceiveResult arp_cache_receive_packet(
 enum class OutboundEthernetKind {
     Ipv4Frame,
     ArpRequestFrame,
+    ArpReplyFrame,
     Pending,
     Drop,
 };
@@ -149,13 +150,28 @@ struct OutboundEthernetOutput {
     uint64_t size;
 };
 
-OutboundEthernetOutput build_direct_ipv4_ethernet_intent(
-    ArpCache& cache,
+OutboundEthernetOutput build_ipv4_ethernet_frame(
+    ethernet::EthernetMac local_mac,
+    ethernet::EthernetMac destination_mac,
+    const uint8_t* ipv4_packet,
+    uint64_t ipv4_packet_size,
+    uint8_t* output,
+    uint64_t output_capacity
+);
+
+OutboundEthernetOutput build_arp_request_ethernet_frame(
     ethernet::EthernetMac local_mac,
     ipv4_route::Ipv4Address local_ip,
     ipv4_route::Ipv4Address target_ip,
-    const uint8_t* ipv4_packet,
-    uint64_t ipv4_packet_size,
+    uint8_t* output,
+    uint64_t output_capacity
+);
+
+OutboundEthernetOutput build_arp_reply_ethernet_frame(
+    ethernet::EthernetMac local_mac,
+    ipv4_route::Ipv4Address local_ip,
+    ethernet::EthernetMac requester_mac,
+    ipv4_route::Ipv4Address requester_ip,
     uint8_t* output,
     uint64_t output_capacity
 );

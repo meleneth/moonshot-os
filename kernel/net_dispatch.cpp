@@ -1,0 +1,352 @@
+#include "net_dispatch.hpp"
+
+#include "tcp_segment.hpp"
+#include "udp.hpp"
+
+namespace net_dispatch {
+
+namespace {
+
+bool emit_action(NetDispatchResult& result, NetAction action) {
+    if (result.action_count >= MAX_NET_ACTIONS) {
+        return false;
+    }
+    result.actions[result.action_count] = action;
+    ++result.action_count;
+    return true;
+}
+
+void emit_drop(NetDispatchResult& result) {
+    emit_action(
+        result,
+        NetAction{
+            .kind = NetActionKind::Drop,
+            .frame_index = NET_NO_FRAME_INDEX,
+            .frame_size = 0,
+            .tcp_kind = tcp_fsm::TcpActionKind::Drop,
+            .from = tcp_fsm::TcpConnectionState::Closed,
+            .to = tcp_fsm::TcpConnectionState::Closed,
+            .connection_index = static_cast<size_t>(-1),
+            .listener_index = static_cast<size_t>(-1),
+        }
+    );
+}
+
+uint8_t* reserve_frame(NetDispatchResult& result, size_t* frame_index) {
+    if (frame_index == nullptr || result.frame_count >= MAX_NET_FRAMES) {
+        return nullptr;
+    }
+
+    *frame_index = result.frame_count;
+    result.frames[result.frame_count].size = 0;
+    ++result.frame_count;
+    return result.frames[*frame_index].bytes;
+}
+
+void publish_frame(NetDispatchResult& result, size_t frame_index, uint32_t frame_size) {
+    if (frame_index >= result.frame_count) {
+        return;
+    }
+    result.frames[frame_index].size = frame_size;
+    emit_action(
+        result,
+        NetAction{
+            .kind = NetActionKind::TransmitFrame,
+            .frame_index = frame_index,
+            .frame_size = frame_size,
+            .tcp_kind = tcp_fsm::TcpActionKind::Drop,
+            .from = tcp_fsm::TcpConnectionState::Closed,
+            .to = tcp_fsm::TcpConnectionState::Closed,
+            .connection_index = static_cast<size_t>(-1),
+            .listener_index = static_cast<size_t>(-1),
+        }
+    );
+}
+
+void translate_tcp_event(
+    NetDispatchResult& result,
+    const tcp_endpoint::TcpEventIntent& event
+) {
+    NetActionKind kind = NetActionKind::Drop;
+    if (event.kind == tcp_fsm::TcpActionKind::PublishAccepted) {
+        kind = NetActionKind::PublishTcpAccepted;
+    } else if (event.kind == tcp_fsm::TcpActionKind::PublishReadable) {
+        kind = NetActionKind::PublishTcpReadable;
+    } else if (event.kind == tcp_fsm::TcpActionKind::PublishClosedByPeer) {
+        kind = NetActionKind::PublishTcpClosedByPeer;
+    } else if (event.kind == tcp_fsm::TcpActionKind::ObserveTransition) {
+        kind = NetActionKind::ObserveTransition;
+    }
+
+    emit_action(
+        result,
+        NetAction{
+            .kind = kind,
+            .frame_index = NET_NO_FRAME_INDEX,
+            .frame_size = 0,
+            .tcp_kind = event.kind,
+            .from = event.from,
+            .to = event.to,
+            .connection_index = event.connection_index,
+            .listener_index = static_cast<size_t>(-1),
+        }
+    );
+}
+
+void emit_udp_event(
+    NetDispatchResult& result,
+    const udp_endpoint::UdpEventIntent& event
+) {
+    if (event.kind != udp_endpoint::UdpEventKind::UdpReadable) {
+        emit_drop(result);
+        return;
+    }
+
+    emit_action(
+        result,
+        NetAction{
+            .kind = NetActionKind::PublishUdpReadable,
+            .frame_index = NET_NO_FRAME_INDEX,
+            .frame_size = 0,
+            .tcp_kind = tcp_fsm::TcpActionKind::Drop,
+            .from = tcp_fsm::TcpConnectionState::Closed,
+            .to = tcp_fsm::TcpConnectionState::Closed,
+            .connection_index = static_cast<size_t>(-1),
+            .listener_index = event.listener_index,
+        }
+    );
+}
+
+void emit_arp_request_frame(
+    NetDispatchResult& result,
+    const NetStack& stack,
+    ipv4_route::Ipv4Address target_ip
+) {
+    size_t frame_index = NET_NO_FRAME_INDEX;
+    uint8_t* frame = reserve_frame(result, &frame_index);
+    if (frame == nullptr) {
+        emit_drop(result);
+        return;
+    }
+
+    const arp::OutboundEthernetOutput built = arp::build_arp_request_ethernet_frame(
+        stack.local_mac,
+        stack.local_ip,
+        target_ip,
+        frame,
+        NET_FRAME_BUFFER_SIZE
+    );
+    if (built.result != arp::OutboundEthernetResult::Ok) {
+        emit_drop(result);
+        return;
+    }
+
+    publish_frame(result, frame_index, static_cast<uint32_t>(built.size));
+}
+
+void emit_ipv4_frame(
+    NetDispatchResult& result,
+    const NetStack& stack,
+    ethernet::EthernetMac destination_mac,
+    const uint8_t* packet,
+    uint64_t packet_size
+) {
+    size_t frame_index = NET_NO_FRAME_INDEX;
+    uint8_t* frame = reserve_frame(result, &frame_index);
+    if (frame == nullptr) {
+        emit_drop(result);
+        return;
+    }
+
+    const arp::OutboundEthernetOutput built = arp::build_ipv4_ethernet_frame(
+        stack.local_mac,
+        destination_mac,
+        packet,
+        packet_size,
+        frame,
+        NET_FRAME_BUFFER_SIZE
+    );
+    if (built.result != arp::OutboundEthernetResult::Ok) {
+        emit_drop(result);
+        return;
+    }
+
+    publish_frame(result, frame_index, static_cast<uint32_t>(built.size));
+}
+
+void emit_tcp_outbound(
+    NetDispatchResult& result,
+    NetStack& stack,
+    const tcp_endpoint::TcpOutboundIntent& intent
+) {
+    uint8_t ipv4_packet[tcp_endpoint::IPV4_TCP_HEADER_SIZE]{};
+    const tcp_endpoint::PacketBuildOutput packet =
+        tcp_endpoint::build_ipv4_tcp_packet(intent, ipv4_packet, sizeof(ipv4_packet));
+    if (packet.result != tcp_endpoint::PacketBuildResult::Ok) {
+        emit_drop(result);
+        return;
+    }
+
+    const arp::ArpResolutionResult resolved =
+        arp::arp_cache_resolve_ipv4(stack.arp_cache, stack.local_mac, stack.local_ip, intent.remote_ip);
+    if (resolved.kind == arp::ArpResolutionKind::Resolved) {
+        emit_ipv4_frame(result, stack, resolved.destination_mac, ipv4_packet, packet.size);
+        return;
+    }
+    if (resolved.kind == arp::ArpResolutionKind::ArpRequest) {
+        emit_arp_request_frame(result, stack, intent.remote_ip);
+        return;
+    }
+    if (resolved.kind == arp::ArpResolutionKind::Pending) {
+        return;
+    }
+
+    emit_drop(result);
+}
+
+void dispatch_arp(NetDispatchResult& result, NetStack& stack, const ethernet::EthernetFrameView& frame) {
+    arp::ArpIpv4Packet packet{};
+    const arp::ParseResult parsed = arp::parse_arp_ipv4_packet(frame.payload, frame.payload_length, &packet);
+    if (parsed != arp::ParseResult::Ok) {
+        emit_drop(result);
+        return;
+    }
+
+    const arp::ArpReceiveResult received =
+        arp::arp_cache_receive_packet(stack.arp_cache, packet, stack.local_mac, stack.local_ip);
+    if (received.kind != arp::ArpReceiveKind::Reply) {
+        return;
+    }
+
+    size_t frame_index = NET_NO_FRAME_INDEX;
+    uint8_t* frame_bytes = reserve_frame(result, &frame_index);
+    if (frame_bytes == nullptr) {
+        emit_drop(result);
+        return;
+    }
+
+    const arp::OutboundEthernetOutput built = arp::build_arp_reply_ethernet_frame(
+        stack.local_mac,
+        stack.local_ip,
+        packet.sender_mac,
+        packet.sender_ip,
+        frame_bytes,
+        NET_FRAME_BUFFER_SIZE
+    );
+    if (built.result != arp::OutboundEthernetResult::Ok) {
+        emit_drop(result);
+        return;
+    }
+
+    publish_frame(result, frame_index, static_cast<uint32_t>(built.size));
+}
+
+void dispatch_tcp(
+    NetDispatchResult& result,
+    NetStack& stack,
+    const ipv4_route::Ipv4PacketView& packet
+) {
+    tcp_segment::ParsedSegment tcp{};
+    const tcp_segment::ParseResult parsed =
+        tcp_segment::parse_segment(packet.payload, packet.payload_length, &tcp);
+    if (parsed != tcp_segment::ParseResult::Ok) {
+        emit_drop(result);
+        return;
+    }
+
+    const tcp_endpoint::TcpEndpointResult endpoint_result =
+        tcp_endpoint::tcp_endpoint_receive(stack.tcp_endpoint, packet, tcp.view);
+    for (size_t i = 0; i < endpoint_result.outbound_count; ++i) {
+        emit_tcp_outbound(result, stack, endpoint_result.outbound[i]);
+    }
+    for (size_t i = 0; i < endpoint_result.event_count; ++i) {
+        translate_tcp_event(result, endpoint_result.events[i]);
+    }
+}
+
+void dispatch_udp(
+    NetDispatchResult& result,
+    NetStack& stack,
+    const ipv4_route::Ipv4PacketView& packet
+) {
+    if (packet.payload_length > UINT32_MAX) {
+        emit_drop(result);
+        return;
+    }
+
+    const udp::UdpParseResult parsed =
+        udp::parse_udp_datagram(packet.payload, static_cast<uint32_t>(packet.payload_length));
+    if (parsed.status != udp::UdpParseStatus::Ok) {
+        emit_drop(result);
+        return;
+    }
+
+    const udp_endpoint::UdpEndpointResult endpoint_result =
+        udp_endpoint::udp_endpoint_receive(stack.udp_endpoint, packet, parsed.datagram);
+    for (size_t i = 0; i < endpoint_result.event_count; ++i) {
+        emit_udp_event(result, endpoint_result.events[i]);
+    }
+}
+
+void dispatch_ipv4(NetDispatchResult& result, NetStack& stack, const ethernet::EthernetFrameView& frame) {
+    const ipv4_route::RouteConfig config{
+        .local_address = stack.local_ip,
+        .accept_limited_broadcast = true,
+    };
+    const ipv4_route::RouteResult route = ipv4_route::route_packet(config, frame.payload, frame.payload_length);
+    if (route.action == ipv4_route::RouteActionKind::DeliverTcp) {
+        dispatch_tcp(result, stack, route.packet);
+        return;
+    }
+    if (route.action == ipv4_route::RouteActionKind::DeliverUdp) {
+        dispatch_udp(result, stack, route.packet);
+        return;
+    }
+
+    emit_drop(result);
+}
+
+} // namespace
+
+NetStack make_stack(
+    ethernet::EthernetMac local_mac,
+    ipv4_route::Ipv4Address local_ip,
+    uint16_t tcp_listen_port
+) {
+    return NetStack{
+        .local_mac = local_mac,
+        .local_ip = local_ip,
+        .arp_cache = {},
+        .tcp_endpoint = tcp_endpoint::make_endpoint(local_ip, tcp_listen_port),
+        .udp_endpoint = udp_endpoint::make_endpoint(local_ip),
+    };
+}
+
+NetDispatchResult net_receive_ethernet_frame(
+    NetStack& stack,
+    const uint8_t* frame,
+    uint32_t frame_size
+) {
+    NetDispatchResult result{};
+    ethernet::EthernetFrameView parsed{};
+    const ethernet::ParseResult ethernet_parsed =
+        ethernet::parse_ethernet_frame(frame, frame_size, &parsed);
+    if (ethernet_parsed != ethernet::ParseResult::Ok) {
+        emit_drop(result);
+        return result;
+    }
+
+    if (parsed.ethertype == ethernet::ETHERTYPE_ARP) {
+        dispatch_arp(result, stack, parsed);
+        return result;
+    }
+    if (parsed.ethertype == ethernet::ETHERTYPE_IPV4) {
+        dispatch_ipv4(result, stack, parsed);
+        return result;
+    }
+
+    emit_drop(result);
+    return result;
+}
+
+} // namespace net_dispatch
