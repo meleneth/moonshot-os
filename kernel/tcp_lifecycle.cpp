@@ -2,165 +2,35 @@
 
 #include "metrics.hpp"
 
-#include <boost/sml.hpp>
-
 namespace tcp_lifecycle {
-namespace {
 
-namespace sml = boost::sml;
+namespace detail {
 
-struct Free {};
-struct SynReceived {};
-struct Established {};
-struct CloseWait {};
-struct LastAck {};
-struct TimeWait {};
-struct Releasing {};
-
-struct AcceptSyn {};
-struct HandshakeComplete {};
-struct HttpRequestDelivered {};
-struct PeerFinReceived {};
-struct PeerRstReceived {};
-struct FinalTxQueued {};
-struct FinalTxCompleted {};
-struct FinalTxFailed {};
-struct TimeoutExpired {};
-struct ReleaseRequested {};
-struct ReleaseCompleted {};
-
-template <class Initial>
-struct SlotMachine {
-    auto operator()() const {
-        using namespace sml;
-        return make_transition_table(
-            *state<Initial> + event<AcceptSyn> = state<SynReceived>,
-             state<SynReceived> + event<HandshakeComplete> = state<Established>,
-             state<Established> + event<HttpRequestDelivered> = state<Established>,
-             state<CloseWait> + event<HttpRequestDelivered> = state<CloseWait>,
-             state<Established> + event<PeerFinReceived> = state<CloseWait>,
-             state<SynReceived> + event<PeerRstReceived> = state<Releasing>,
-             state<Established> + event<PeerRstReceived> = state<Releasing>,
-             state<CloseWait> + event<PeerRstReceived> = state<Releasing>,
-             state<LastAck> + event<PeerRstReceived> = state<Releasing>,
-             state<TimeWait> + event<PeerRstReceived> = state<Releasing>,
-             state<Established> + event<FinalTxQueued> = state<TimeWait>,
-             state<CloseWait> + event<FinalTxQueued> = state<LastAck>,
-             state<LastAck> + event<FinalTxCompleted> = state<Releasing>,
-             state<TimeWait> + event<FinalTxCompleted> = state<Releasing>,
-             state<LastAck> + event<FinalTxFailed> = state<Releasing>,
-             state<TimeWait> + event<FinalTxFailed> = state<Releasing>,
-             state<SynReceived> + event<TimeoutExpired> = state<Releasing>,
-             state<SynReceived> + event<ReleaseRequested> = state<Releasing>,
-             state<Established> + event<ReleaseRequested> = state<Releasing>,
-             state<CloseWait> + event<ReleaseRequested> = state<Releasing>,
-             state<LastAck> + event<ReleaseRequested> = state<Releasing>,
-             state<TimeWait> + event<ReleaseRequested> = state<Releasing>,
-             state<Releasing> + event<ReleaseCompleted> = state<Free>
-        );
-    }
-};
-
-template <class Machine>
-SlotState current_state(const Machine& machine) {
-    if (machine.is(sml::state<Free>)) return SlotState::Free;
-    if (machine.is(sml::state<SynReceived>)) return SlotState::SynReceived;
-    if (machine.is(sml::state<Established>)) return SlotState::Established;
-    if (machine.is(sml::state<CloseWait>)) return SlotState::CloseWait;
-    if (machine.is(sml::state<LastAck>)) return SlotState::LastAck;
-    if (machine.is(sml::state<TimeWait>)) return SlotState::TimeWait;
-    return SlotState::Releasing;
-}
-
-template <class Initial, class Event>
-Transition process_typed(SlotLifecycle& lifecycle, SlotEvent event, ReleaseReason release_reason) {
-    sml::sm<SlotMachine<Initial>> machine{};
-    const bool valid = machine.process_event(Event{});
-    if (!valid) {
-        ++lifecycle.invalid_transition_count;
-        metrics::increment(metrics::Counter::TcpLifecycleInvalidTransitionTotal);
-        return Transition{
-            .valid = false,
-            .from = lifecycle.state,
-            .to = lifecycle.state,
-            .event = event,
-            .release_reason = lifecycle.release_reason,
-        };
-    }
-
-    const SlotState from = lifecycle.state;
-    const SlotState to = current_state(machine);
-    lifecycle.state = to;
-    if (to == SlotState::Releasing) {
-        lifecycle.release_reason = release_reason;
-    }
-    ++lifecycle.transition_count;
-    metrics::increment(metrics::Counter::TcpLifecycleTransitionTotal);
-    if (to == SlotState::Releasing) {
-        metrics::increment(metrics::Counter::TcpReleaseTotal);
-        if (release_reason == ReleaseReason::SynReceivedTimeout) {
-            metrics::increment(metrics::Counter::TcpTimeoutReleaseTotal);
-        }
-    }
+Transition invalid_transition(SlotLifecycle& lifecycle, SlotState from, SlotEvent event) {
+    ++lifecycle.invalid_transition_count;
+    metrics::increment(metrics::Counter::TcpLifecycleInvalidTransitionTotal);
     return Transition{
-        .valid = true,
+        .valid = false,
         .from = from,
-        .to = to,
+        .to = from,
         .event = event,
         .release_reason = lifecycle.release_reason,
     };
 }
 
-template <class Initial>
-Transition process_event_for_initial(SlotLifecycle& lifecycle, SlotEvent event, ReleaseReason reason) {
-    switch (event) {
-    case SlotEvent::AcceptSyn:
-        return process_typed<Initial, AcceptSyn>(lifecycle, event, reason);
-    case SlotEvent::HandshakeComplete:
-        return process_typed<Initial, HandshakeComplete>(lifecycle, event, reason);
-    case SlotEvent::HttpRequestDelivered:
-        return process_typed<Initial, HttpRequestDelivered>(lifecycle, event, reason);
-    case SlotEvent::PeerFinReceived:
-        return process_typed<Initial, PeerFinReceived>(lifecycle, event, reason);
-    case SlotEvent::PeerRstReceived:
-        return process_typed<Initial, PeerRstReceived>(lifecycle, event, reason);
-    case SlotEvent::FinalTxQueued:
-        return process_typed<Initial, FinalTxQueued>(lifecycle, event, reason);
-    case SlotEvent::FinalTxCompleted:
-        return process_typed<Initial, FinalTxCompleted>(lifecycle, event, reason);
-    case SlotEvent::FinalTxFailed:
-        return process_typed<Initial, FinalTxFailed>(lifecycle, event, reason);
-    case SlotEvent::TimeoutExpired:
-        return process_typed<Initial, TimeoutExpired>(lifecycle, event, reason);
-    case SlotEvent::ReleaseRequested:
-        return process_typed<Initial, ReleaseRequested>(lifecycle, event, reason);
-    case SlotEvent::ReleaseCompleted:
-        return process_typed<Initial, ReleaseCompleted>(lifecycle, event, reason);
-    }
-    return process_typed<Initial, ReleaseRequested>(lifecycle, event, reason);
+void record_valid_transition(SlotLifecycle& lifecycle) {
+    ++lifecycle.transition_count;
+    metrics::increment(metrics::Counter::TcpLifecycleTransitionTotal);
 }
 
-} // namespace
-
-Transition process(SlotLifecycle& lifecycle, SlotEvent event, ReleaseReason release_reason) {
-    switch (lifecycle.state) {
-    case SlotState::Free:
-        return process_event_for_initial<Free>(lifecycle, event, release_reason);
-    case SlotState::SynReceived:
-        return process_event_for_initial<SynReceived>(lifecycle, event, release_reason);
-    case SlotState::Established:
-        return process_event_for_initial<Established>(lifecycle, event, release_reason);
-    case SlotState::CloseWait:
-        return process_event_for_initial<CloseWait>(lifecycle, event, release_reason);
-    case SlotState::LastAck:
-        return process_event_for_initial<LastAck>(lifecycle, event, release_reason);
-    case SlotState::TimeWait:
-        return process_event_for_initial<TimeWait>(lifecycle, event, release_reason);
-    case SlotState::Releasing:
-        return process_event_for_initial<Releasing>(lifecycle, event, release_reason);
+void record_release(ReleaseReason release_reason) {
+    metrics::increment(metrics::Counter::TcpReleaseTotal);
+    if (release_reason == ReleaseReason::SynReceivedTimeout) {
+        metrics::increment(metrics::Counter::TcpTimeoutReleaseTotal);
     }
-    return process_event_for_initial<Free>(lifecycle, event, release_reason);
 }
+
+} // namespace detail
 
 tcp_fsm::TcpConnectionState tcp_state_for(SlotState state) {
     switch (state) {

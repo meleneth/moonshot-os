@@ -801,65 +801,84 @@ TEST_CASE("TCP local close after response waits in teardown until TX completion"
 }
 
 TEST_CASE("TCP slot lifecycle makes normal release path explicit") {
+    namespace events = tcp_lifecycle::events;
+
     tcp_lifecycle::SlotLifecycle lifecycle{};
     CHECK(lifecycle.state == tcp_lifecycle::SlotState::Free);
 
-    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::AcceptSyn).to ==
+    CHECK(tcp_lifecycle::process(lifecycle, events::AcceptSyn{}).to ==
           tcp_lifecycle::SlotState::SynReceived);
-    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::HandshakeComplete).to ==
+    CHECK(tcp_lifecycle::process(lifecycle, events::HandshakeComplete{}).to ==
           tcp_lifecycle::SlotState::Established);
-    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::HttpRequestDelivered).to ==
+    CHECK(tcp_lifecycle::process(lifecycle, events::HttpRequestDelivered{}).to ==
           tcp_lifecycle::SlotState::Established);
-    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::FinalTxQueued).to ==
+    CHECK(tcp_lifecycle::process(lifecycle, events::FinalTxQueued{}).to ==
           tcp_lifecycle::SlotState::TimeWait);
     const tcp_lifecycle::Transition final_tx =
-        tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::FinalTxCompleted);
+        tcp_lifecycle::process(lifecycle, events::FinalTxCompleted{});
     CHECK(final_tx.to == tcp_lifecycle::SlotState::Releasing);
     CHECK(final_tx.release_reason == tcp_lifecycle::ReleaseReason::FinalTxComplete);
-    CHECK(tcp_lifecycle::process(lifecycle, tcp_lifecycle::SlotEvent::ReleaseCompleted).to ==
+    CHECK(tcp_lifecycle::process(lifecycle, events::ReleaseCompleted{}).to ==
           tcp_lifecycle::SlotState::Free);
+    CHECK(lifecycle.release_reason == tcp_lifecycle::ReleaseReason::FinalTxComplete);
 }
 
 TEST_CASE("TCP slot lifecycle records timeout, RST, TX failure, and invalid transitions") {
+    namespace events = tcp_lifecycle::events;
+
     tcp_lifecycle::SlotLifecycle timeout{};
-    REQUIRE(tcp_lifecycle::process(timeout, tcp_lifecycle::SlotEvent::AcceptSyn).valid);
+    REQUIRE(tcp_lifecycle::process(timeout, events::AcceptSyn{}).valid);
     const tcp_lifecycle::Transition timed_out = tcp_lifecycle::process(
         timeout,
-        tcp_lifecycle::SlotEvent::TimeoutExpired,
-        tcp_lifecycle::ReleaseReason::SynReceivedTimeout
+        events::TimeoutExpired{}
     );
     CHECK(timed_out.to == tcp_lifecycle::SlotState::Releasing);
     CHECK(timed_out.release_reason == tcp_lifecycle::ReleaseReason::SynReceivedTimeout);
 
     tcp_lifecycle::SlotLifecycle rst{};
-    REQUIRE(tcp_lifecycle::process(rst, tcp_lifecycle::SlotEvent::AcceptSyn).valid);
-    REQUIRE(tcp_lifecycle::process(rst, tcp_lifecycle::SlotEvent::HandshakeComplete).valid);
+    REQUIRE(tcp_lifecycle::process(rst, events::AcceptSyn{}).valid);
+    REQUIRE(tcp_lifecycle::process(rst, events::HandshakeComplete{}).valid);
     const tcp_lifecycle::Transition reset = tcp_lifecycle::process(
         rst,
-        tcp_lifecycle::SlotEvent::PeerRstReceived,
-        tcp_lifecycle::ReleaseReason::ResetReceived
+        events::PeerRstReceived{}
     );
     CHECK(reset.to == tcp_lifecycle::SlotState::Releasing);
     CHECK(reset.release_reason == tcp_lifecycle::ReleaseReason::ResetReceived);
 
     tcp_lifecycle::SlotLifecycle tx_failed{};
-    REQUIRE(tcp_lifecycle::process(tx_failed, tcp_lifecycle::SlotEvent::AcceptSyn).valid);
-    REQUIRE(tcp_lifecycle::process(tx_failed, tcp_lifecycle::SlotEvent::HandshakeComplete).valid);
-    REQUIRE(tcp_lifecycle::process(tx_failed, tcp_lifecycle::SlotEvent::FinalTxQueued).valid);
+    REQUIRE(tcp_lifecycle::process(tx_failed, events::AcceptSyn{}).valid);
+    REQUIRE(tcp_lifecycle::process(tx_failed, events::HandshakeComplete{}).valid);
+    REQUIRE(tcp_lifecycle::process(tx_failed, events::FinalTxQueued{}).valid);
     const tcp_lifecycle::Transition failed = tcp_lifecycle::process(
         tx_failed,
-        tcp_lifecycle::SlotEvent::FinalTxFailed,
-        tcp_lifecycle::ReleaseReason::TxAbort
+        events::FinalTxFailed{}
     );
     CHECK(failed.to == tcp_lifecycle::SlotState::Releasing);
     CHECK(failed.release_reason == tcp_lifecycle::ReleaseReason::TxAbort);
 
+    tcp_lifecycle::SlotLifecycle release_requested{};
+    REQUIRE(tcp_lifecycle::process(release_requested, events::AcceptSyn{}).valid);
+    const tcp_lifecycle::Transition requested = tcp_lifecycle::process(
+        release_requested,
+        events::ReleaseRequested{.release_reason = tcp_lifecycle::ReleaseReason::ClosedInvariant}
+    );
+    CHECK(requested.to == tcp_lifecycle::SlotState::Releasing);
+    CHECK(requested.release_reason == tcp_lifecycle::ReleaseReason::ClosedInvariant);
+
+    tcp_lifecycle::SlotLifecycle close_wait{};
+    close_wait.state = tcp_lifecycle::SlotState::CloseWait;
+    CHECK(tcp_lifecycle::process(close_wait, events::HttpRequestDelivered{}).to ==
+          tcp_lifecycle::SlotState::CloseWait);
+
     const uint64_t invalid_before = metrics::value(metrics::Counter::TcpLifecycleInvalidTransitionTotal);
     tcp_lifecycle::SlotLifecycle invalid{};
+    invalid.release_reason = tcp_lifecycle::ReleaseReason::ResetReceived;
     const tcp_lifecycle::Transition bad =
-        tcp_lifecycle::process(invalid, tcp_lifecycle::SlotEvent::FinalTxCompleted);
+        tcp_lifecycle::process(invalid, events::FinalTxCompleted{});
     CHECK_FALSE(bad.valid);
     CHECK(invalid.state == tcp_lifecycle::SlotState::Free);
+    CHECK(invalid.release_reason == tcp_lifecycle::ReleaseReason::ResetReceived);
+    CHECK(bad.release_reason == tcp_lifecycle::ReleaseReason::ResetReceived);
     CHECK(metrics::value(metrics::Counter::TcpLifecycleInvalidTransitionTotal) == invalid_before + 1);
 }
 

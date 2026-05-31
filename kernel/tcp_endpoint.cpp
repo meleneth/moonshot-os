@@ -178,44 +178,44 @@ bool has_action(const tcp_fsm::TcpStepResult& step, tcp_fsm::TcpActionKind kind)
     return false;
 }
 
-tcp_lifecycle::SlotEvent lifecycle_event_for_transition(
-    tcp_fsm::TcpConnectionState from,
-    tcp_fsm::TcpConnectionState to
-) {
-    if (from == tcp_fsm::TcpConnectionState::Listen &&
-        to == tcp_fsm::TcpConnectionState::SynReceived) {
-        return tcp_lifecycle::SlotEvent::AcceptSyn;
+template <class Event>
+void apply_lifecycle_event(TcpConnectionSlot& slot, Event event) {
+    const tcp_lifecycle::Transition transition = tcp_lifecycle::process(
+        slot.lifecycle,
+        event
+    );
+    if (transition.valid) {
+        slot.connection.state = tcp_lifecycle::tcp_state_for(slot.lifecycle.state);
     }
-    if (from == tcp_fsm::TcpConnectionState::SynReceived &&
-        to == tcp_fsm::TcpConnectionState::Established) {
-        return tcp_lifecycle::SlotEvent::HandshakeComplete;
-    }
-    if (from == tcp_fsm::TcpConnectionState::Established &&
-        to == tcp_fsm::TcpConnectionState::CloseWait) {
-        return tcp_lifecycle::SlotEvent::PeerFinReceived;
-    }
-    if (from == tcp_fsm::TcpConnectionState::Established &&
-        to == tcp_fsm::TcpConnectionState::TimeWait) {
-        return tcp_lifecycle::SlotEvent::FinalTxQueued;
-    }
-    if (from == tcp_fsm::TcpConnectionState::CloseWait &&
-        to == tcp_fsm::TcpConnectionState::LastAck) {
-        return tcp_lifecycle::SlotEvent::FinalTxQueued;
-    }
-    return tcp_lifecycle::SlotEvent::ReleaseRequested;
 }
 
 void apply_lifecycle_transition(TcpConnectionSlot& slot, const tcp_fsm::TcpAction& action) {
     if (action.kind != tcp_fsm::TcpActionKind::ObserveTransition) {
         return;
     }
-    const tcp_lifecycle::Transition transition = tcp_lifecycle::process(
-        slot.lifecycle,
-        lifecycle_event_for_transition(action.from, action.to)
-    );
-    if (transition.valid) {
-        slot.connection.state = tcp_lifecycle::tcp_state_for(slot.lifecycle.state);
+    if (action.from == tcp_fsm::TcpConnectionState::Listen &&
+        action.to == tcp_fsm::TcpConnectionState::SynReceived) {
+        apply_lifecycle_event(slot, tcp_lifecycle::events::AcceptSyn{});
+        return;
     }
+    if (action.from == tcp_fsm::TcpConnectionState::SynReceived &&
+        action.to == tcp_fsm::TcpConnectionState::Established) {
+        apply_lifecycle_event(slot, tcp_lifecycle::events::HandshakeComplete{});
+        return;
+    }
+    if (action.from == tcp_fsm::TcpConnectionState::Established &&
+        action.to == tcp_fsm::TcpConnectionState::CloseWait) {
+        apply_lifecycle_event(slot, tcp_lifecycle::events::PeerFinReceived{});
+        return;
+    }
+    if ((action.from == tcp_fsm::TcpConnectionState::Established &&
+         action.to == tcp_fsm::TcpConnectionState::TimeWait) ||
+        (action.from == tcp_fsm::TcpConnectionState::CloseWait &&
+         action.to == tcp_fsm::TcpConnectionState::LastAck)) {
+        apply_lifecycle_event(slot, tcp_lifecycle::events::FinalTxQueued{});
+        return;
+    }
+    apply_lifecycle_event(slot, tcp_lifecycle::events::ReleaseRequested{});
 }
 
 TcpOutboundIntent make_outbound_intent(
@@ -354,18 +354,25 @@ bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_in
     }
     TcpConnectionSlot& slot = endpoint.slots[connection_index];
     if (slot.lifecycle.state != tcp_lifecycle::SlotState::Releasing) {
-        const tcp_lifecycle::SlotEvent event =
-            reason == TcpReleaseReason::ResetReceived ? tcp_lifecycle::SlotEvent::PeerRstReceived :
-            reason == TcpReleaseReason::SynReceivedTimeout ? tcp_lifecycle::SlotEvent::TimeoutExpired :
-            reason == TcpReleaseReason::TxAbort ? tcp_lifecycle::SlotEvent::FinalTxFailed :
-            tcp_lifecycle::SlotEvent::ReleaseRequested;
-        const tcp_lifecycle::Transition transition = tcp_lifecycle::process(slot.lifecycle, event, reason);
+        tcp_lifecycle::Transition transition{};
+        if (reason == TcpReleaseReason::ResetReceived) {
+            transition = tcp_lifecycle::process(slot.lifecycle, tcp_lifecycle::events::PeerRstReceived{});
+        } else if (reason == TcpReleaseReason::SynReceivedTimeout) {
+            transition = tcp_lifecycle::process(slot.lifecycle, tcp_lifecycle::events::TimeoutExpired{});
+        } else if (reason == TcpReleaseReason::TxAbort) {
+            transition = tcp_lifecycle::process(slot.lifecycle, tcp_lifecycle::events::FinalTxFailed{});
+        } else {
+            transition = tcp_lifecycle::process(
+                slot.lifecycle,
+                tcp_lifecycle::events::ReleaseRequested{.release_reason = reason}
+            );
+        }
         if (!transition.valid || slot.lifecycle.state != tcp_lifecycle::SlotState::Releasing) {
             return false;
         }
     }
     const tcp_lifecycle::Transition released =
-        tcp_lifecycle::process(slot.lifecycle, tcp_lifecycle::SlotEvent::ReleaseCompleted, reason);
+        tcp_lifecycle::process(slot.lifecycle, tcp_lifecycle::events::ReleaseCompleted{});
     if (!released.valid) {
         return false;
     }
@@ -405,29 +412,6 @@ size_t tcp_endpoint_tick(TcpEndpoint& endpoint) {
         }
     }
     return released;
-}
-
-tcp_lifecycle::Transition tcp_endpoint_apply_lifecycle_event(
-    TcpEndpoint& endpoint,
-    size_t connection_index,
-    tcp_lifecycle::SlotEvent event,
-    TcpReleaseReason reason
-) {
-    if (connection_index >= MAX_TCP_CONNECTIONS || !endpoint.slots[connection_index].in_use) {
-        return tcp_lifecycle::Transition{
-            .valid = false,
-            .from = tcp_lifecycle::SlotState::Free,
-            .to = tcp_lifecycle::SlotState::Free,
-            .event = event,
-            .release_reason = reason,
-        };
-    }
-    TcpConnectionSlot& slot = endpoint.slots[connection_index];
-    const tcp_lifecycle::Transition transition = tcp_lifecycle::process(slot.lifecycle, event, reason);
-    if (transition.valid) {
-        slot.connection.state = tcp_lifecycle::tcp_state_for(slot.lifecycle.state);
-    }
-    return transition;
 }
 
 PacketBuildOutput build_ipv4_tcp_packet(

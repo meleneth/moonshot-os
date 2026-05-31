@@ -97,12 +97,28 @@ bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_in
 bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index, TcpReleaseReason reason);
 size_t tcp_endpoint_active_connection_count(const TcpEndpoint& endpoint);
 size_t tcp_endpoint_tick(TcpEndpoint& endpoint);
+template <class Event>
 tcp_lifecycle::Transition tcp_endpoint_apply_lifecycle_event(
     TcpEndpoint& endpoint,
     size_t connection_index,
-    tcp_lifecycle::SlotEvent event,
-    TcpReleaseReason reason = TcpReleaseReason::FinalTxComplete
-);
+    Event event
+) {
+    if (connection_index >= MAX_TCP_CONNECTIONS || !endpoint.slots[connection_index].in_use) {
+        return tcp_lifecycle::Transition{
+            .valid = false,
+            .from = tcp_lifecycle::SlotState::Free,
+            .to = tcp_lifecycle::SlotState::Free,
+            .event = Event::id,
+            .release_reason = TcpReleaseReason::ClosedInvariant,
+        };
+    }
+    TcpConnectionSlot& slot = endpoint.slots[connection_index];
+    const tcp_lifecycle::Transition transition = tcp_lifecycle::process(slot.lifecycle, event);
+    if (transition.valid) {
+        slot.connection.state = tcp_lifecycle::tcp_state_for(slot.lifecycle.state);
+    }
+    return transition;
+}
 
 PacketBuildOutput build_ipv4_tcp_packet(
     const TcpOutboundIntent& intent,

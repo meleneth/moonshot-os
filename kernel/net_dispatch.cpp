@@ -673,7 +673,7 @@ NetDispatchResult net_tcp_final_tx_submitted(
     const tcp_lifecycle::Transition queued = tcp_endpoint::tcp_endpoint_apply_lifecycle_event(
         stack.tcp_endpoint,
         connection_index,
-        tcp_lifecycle::SlotEvent::FinalTxQueued
+        tcp_lifecycle::events::FinalTxQueued{}
     );
     if (!queued.valid) {
         emit_drop(result);
@@ -704,8 +704,7 @@ NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_
     const tcp_lifecycle::Transition completed = tcp_endpoint::tcp_endpoint_apply_lifecycle_event(
         stack.tcp_endpoint,
         connection_index,
-        tcp_lifecycle::SlotEvent::FinalTxCompleted,
-        tcp_endpoint::TcpReleaseReason::FinalTxComplete
+        tcp_lifecycle::events::FinalTxCompleted{}
     );
     if (!completed.valid) {
         emit_drop(result);
