@@ -144,6 +144,8 @@ uint8_t io_read8(uint16_t offset) {
     return arch::x86_64::inb(static_cast<uint16_t>(net.io_base + offset));
 }
 
+bool send_ethernet_frame(const uint8_t* frame, uint32_t frame_size);
+
 uint16_t io_read16(uint16_t offset) {
     return arch::x86_64::inw(static_cast<uint16_t>(net.io_base + offset));
 }
@@ -359,6 +361,9 @@ void log_tcp_endpoint_result(const tcp_endpoint::TcpEndpointResult& result) {
         serial::write(" size ");
         serial::write_hex(outbound.size);
         serial::write("\n");
+        if (outbound.result == arp::OutboundEthernetResult::Ok && outbound.size > 0) {
+            send_ethernet_frame(frame, static_cast<uint32_t>(outbound.size));
+        }
     }
 
     for (size_t i = 0; i < result.event_count; ++i) {
@@ -414,6 +419,9 @@ void dispatch_arp_packet(const ethernet::EthernetFrameView& frame) {
     serial::write(" size ");
     serial::write_hex(built.size);
     serial::write("\n");
+    if (built.result == ethernet::BuildResult::Ok) {
+        send_ethernet_frame(frame_bytes, static_cast<uint32_t>(built.size));
+    }
 }
 
 void dispatch_ipv4_packet(const uint8_t* packet, uint64_t size) {
@@ -529,7 +537,7 @@ bool ensure_tx_buffers() {
     return true;
 }
 
-bool send_ethernet_frame(uint16_t ethertype, const uint8_t* payload, uint32_t payload_size) {
+bool send_ethernet_frame(const uint8_t* frame, uint32_t frame_size) {
     if (!ensure_tx_buffers()) {
         return false;
     }
@@ -541,33 +549,35 @@ bool send_ethernet_frame(uint16_t ethertype, const uint8_t* payload, uint32_t pa
     }
 
     constexpr uint32_t MIN_ETHERNET_FRAME_SIZE = 60;
-    if (payload_size > FRAME_BUFFER_SIZE - ETH_HEADER_SIZE) {
-        serial::write("virtio-net TX payload too large\n");
+    if (frame == nullptr) {
+        serial::write("virtio-net TX null frame\n");
+        return false;
+    }
+    if (frame_size < ETH_HEADER_SIZE) {
+        serial::write("virtio-net TX frame too small\n");
+        return false;
+    }
+    if (frame_size > FRAME_BUFFER_SIZE) {
+        serial::write("virtio-net TX frame too large\n");
         return false;
     }
 
-    uint32_t frame_size = ETH_HEADER_SIZE + payload_size;
-    if (frame_size < MIN_ETHERNET_FRAME_SIZE) {
-        frame_size = MIN_ETHERNET_FRAME_SIZE;
+    uint32_t tx_size = frame_size;
+    if (tx_size < MIN_ETHERNET_FRAME_SIZE) {
+        tx_size = MIN_ETHERNET_FRAME_SIZE;
     }
 
-    for (uint32_t i = 0; i < frame_size; ++i) {
+    for (uint32_t i = 0; i < tx_size; ++i) {
         net.tx_payload[i] = 0;
     }
-    for (uint8_t i = 0; i < 6; ++i) net.tx_payload[i] = 0xff;
-    memcpy_local(net.tx_payload + 6, net.has_mac ? net.mac : FALLBACK_MAC_BYTES, 6);
-    net.tx_payload[12] = static_cast<uint8_t>((ethertype >> 8) & 0xff);
-    net.tx_payload[13] = static_cast<uint8_t>(ethertype & 0xff);
-    if (payload_size > 0) {
-        memcpy_local(net.tx_payload + ETH_HEADER_SIZE, payload, payload_size);
-    }
+    memcpy_local(net.tx_payload, frame, frame_size);
 
     net.tx.desc[TX_HEADER_DESC].addr = net.tx_header_phys;
     net.tx.desc[TX_HEADER_DESC].len = sizeof(VirtioNetHdr);
     net.tx.desc[TX_HEADER_DESC].flags = VIRTQ_DESC_F_NEXT;
     net.tx.desc[TX_HEADER_DESC].next = TX_PAYLOAD_DESC;
     net.tx.desc[TX_PAYLOAD_DESC].addr = net.tx_payload_phys;
-    net.tx.desc[TX_PAYLOAD_DESC].len = frame_size;
+    net.tx.desc[TX_PAYLOAD_DESC].len = tx_size;
     net.tx.desc[TX_PAYLOAD_DESC].flags = 0;
     net.tx.desc[TX_PAYLOAD_DESC].next = 0;
 
@@ -576,8 +586,8 @@ bool send_ethernet_frame(uint16_t ethertype, const uint8_t* payload, uint32_t pa
     net.tx_in_flight = true;
     io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_TX);
     metrics::increment(metrics::Counter::VirtioTxFramesTotal);
-    serial::write("virtio-net TX submitted ethertype ");
-    serial::write_hex(ethertype);
+    serial::write("virtio-net TX submitted frame size ");
+    serial::write_hex(tx_size);
     serial::write("\n");
     poll_tx_complete();
     return true;
@@ -585,7 +595,19 @@ bool send_ethernet_frame(uint16_t ethertype, const uint8_t* payload, uint32_t pa
 
 void send_dummy_broadcast() {
     const uint8_t payload[] = {'M', 'S'};
-    send_ethernet_frame(0x88b5, payload, sizeof(payload));
+    uint8_t frame[ETH_HEADER_SIZE + sizeof(payload)]{};
+    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
+        ethernet::ETHERNET_BROADCAST_MAC,
+        local_mac(),
+        0x88b5,
+        payload,
+        sizeof(payload),
+        frame,
+        sizeof(frame)
+    );
+    if (built.result == ethernet::BuildResult::Ok) {
+        send_ethernet_frame(frame, static_cast<uint32_t>(built.size));
+    }
 }
 
 } // namespace
@@ -684,7 +706,22 @@ void send_metrics_frame() {
         return;
     }
 
-    send_ethernet_frame(MOONSHOT_METRICS_ETHERTYPE, payload, static_cast<uint32_t>(payload_size));
+    uint8_t frame[ETH_HEADER_SIZE + sizeof(payload)]{};
+    const ethernet::BuildOutput built = ethernet::build_ethernet_frame(
+        ethernet::ETHERNET_BROADCAST_MAC,
+        local_mac(),
+        MOONSHOT_METRICS_ETHERTYPE,
+        payload,
+        payload_size,
+        frame,
+        sizeof(frame)
+    );
+    if (built.result != ethernet::BuildResult::Ok) {
+        serial::write("metrics ethernet frame serialization failed\n");
+        return;
+    }
+
+    send_ethernet_frame(frame, static_cast<uint32_t>(built.size));
 }
 
 } // namespace virtio_net
