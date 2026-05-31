@@ -107,6 +107,12 @@ ArpResolutionResult arp_cache_resolve_ipv4(
     ipv4_route::Ipv4Address target_ip
 );
 
+bool arp_cache_learn_ipv4(
+    ArpCache& cache,
+    ipv4_route::Ipv4Address ip,
+    ethernet::EthernetMac mac
+);
+
 enum class ArpReceiveKind {
     NoReply,
     Reply,

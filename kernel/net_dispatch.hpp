@@ -74,6 +74,12 @@ NetDispatchResult net_receive_ethernet_frame(
     const uint8_t* frame,
     uint32_t frame_size
 );
+void net_receive_ethernet_frame_into(
+    NetStack& stack,
+    const uint8_t* frame,
+    uint32_t frame_size,
+    NetDispatchResult& result
+);
 
 NetDispatchResult net_send_tcp_payload(
     NetStack& stack,

@@ -216,6 +216,14 @@ ArpResolutionResult arp_cache_resolve_ipv4(
     return result;
 }
 
+bool arp_cache_learn_ipv4(
+    ArpCache& cache,
+    ipv4_route::Ipv4Address ip,
+    ethernet::EthernetMac mac
+) {
+    return learn_sender(cache, ip, mac);
+}
+
 ArpReceiveResult arp_cache_receive_packet(
     ArpCache& cache,
     const ArpIpv4Packet& packet,

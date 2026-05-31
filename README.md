@@ -108,6 +108,65 @@ In another terminal, run the protocol probe against the QEMU socket-netdev path:
 make probe-net
 ```
 
+QEMU HTTP host-forward smoke test:
+
+```bash
+# terminal 1: build the ISO and start QEMU with host TCP 8080 forwarded to guest port 80
+make run-net-http
+```
+
+```bash
+# terminal 2: run a bounded curl probe
+make smoke-net-http
+```
+
+The host port is configurable:
+
+```bash
+HOST_HTTP_PORT=18080 make run-net-http
+HOST_HTTP_PORT=18080 make smoke-net-http
+```
+
+The host-forward target uses Moonshot's static QEMU user-net address model:
+
+```text
+guest IPv4: 10.0.2.15
+guest netmask: 255.255.255.0
+QEMU user-net gateway/router: 10.0.2.2
+guest HTTP port: 80
+QEMU -netdev: user,id=net0,hostfwd=tcp::${HOST_HTTP_PORT}-10.0.2.15:80
+```
+
+DHCP parsing/client logic exists in the pure stack, but this QEMU host-forward harness bypasses DHCP and configures the guest address statically in the kernel. At virtio-net startup the guest emits a gratuitous ARP-style announcement for `10.0.2.15` so QEMU user networking can associate the static address with the guest MAC before hostfwd traffic arrives. `run-net-http` prints the exact `-netdev` argument, guest IPv4 address, host-forward target, curl command, QEMU pid, and serial log path. Serial output is captured under `build/net-http/serial.log` and tailed while QEMU runs.
+
+A successful curl includes an HTTP 200 response from the resident web service:
+
+```text
+HTTP/1.1 200 OK
+host=moonshot
+path=/
+```
+
+Useful host-side targets:
+
+```bash
+make diagnose-net-http
+make stop-net-http
+make stop-qemu
+```
+
+`run-net-http` refuses to start if `HOST_HTTP_PORT` is already listening. It also stops recorded or matching stale Moonshot host-forward QEMU instances before launching a fresh one. `smoke-net-http` uses curl timeouts and, on failure, prints QEMU process state, host listener information from `ss -ltnp` or `lsof`, readiness markers found in the serial log, and the last serial log lines.
+
+Common failure signatures:
+
+* Port already in use: `run-net-http` reports the listener for `HOST_HTTP_PORT`; choose another port, for example `HOST_HTTP_PORT=18080`.
+* Stale QEMU: `make diagnose-net-http` shows matching QEMU processes; `make stop-net-http` terminates them and removes the recorded pid.
+* No RX activity: diagnostics report missing `virtio-net poll_rx isr_status`, `virtio-net TCP SYN received`, and request/response markers.
+* No DHCP lease: the current host-forward path is static IPv4, not DHCP. The guest should log `virtio-net readiness: dhcp-disabled-static-ip`, `virtio-net readiness: ipv4-configured address 10.0.2.15`, and `virtio-net readiness: static-ip-announced`.
+* No TCP SYN: look for missing `virtio-net TCP SYN received`; this usually points to hostfwd, port/listener trouble, or a mismatch between the kernel static address and the `hostfwd` target address.
+* TCP accept failure: look for `virtio-net TCP accept failed` and the TCP slot dump.
+* HTTP response failure: look for `EventPort delivered HTTP request event`, `HTTP network response TCP send`, and `virtio-net TCP HTTP response bridge`.
+
 Metrics bridge:
 
 ```bash

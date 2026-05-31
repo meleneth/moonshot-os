@@ -416,6 +416,9 @@ void dispatch_ipv4(NetDispatchResult& result, NetStack& stack, const ethernet::E
         .accept_limited_broadcast = true,
     };
     const ipv4_route::RouteResult route = ipv4_route::route_packet(config, frame.payload, frame.payload_length);
+    if (route.parse_result == ipv4_route::ParseResult::Ok) {
+        arp::arp_cache_learn_ipv4(stack.arp_cache, route.packet.src, frame.src);
+    }
     if (route.action == ipv4_route::RouteActionKind::DeliverTcp) {
         dispatch_tcp(result, stack, route.packet);
         return;
@@ -450,25 +453,35 @@ NetDispatchResult net_receive_ethernet_frame(
     uint32_t frame_size
 ) {
     NetDispatchResult result{};
+    net_receive_ethernet_frame_into(stack, frame, frame_size, result);
+    return result;
+}
+
+void net_receive_ethernet_frame_into(
+    NetStack& stack,
+    const uint8_t* frame,
+    uint32_t frame_size,
+    NetDispatchResult& result
+) {
+    result = NetDispatchResult{};
     ethernet::EthernetFrameView parsed{};
     const ethernet::ParseResult ethernet_parsed =
         ethernet::parse_ethernet_frame(frame, frame_size, &parsed);
     if (ethernet_parsed != ethernet::ParseResult::Ok) {
         emit_drop(result);
-        return result;
+        return;
     }
 
     if (parsed.ethertype == ethernet::ETHERTYPE_ARP) {
         dispatch_arp(result, stack, parsed);
-        return result;
+        return;
     }
     if (parsed.ethertype == ethernet::ETHERTYPE_IPV4) {
         dispatch_ipv4(result, stack, parsed);
-        return result;
+        return;
     }
 
     emit_drop(result);
-    return result;
 }
 
 namespace {

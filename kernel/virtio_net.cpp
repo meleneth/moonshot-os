@@ -1,6 +1,7 @@
 #include "virtio_net.hpp"
 
 #include "arch/x86_64.hpp"
+#include "arp.hpp"
 #include "ethernet.hpp"
 #include "http.hpp"
 #include "ipv4_route.hpp"
@@ -9,6 +10,7 @@
 #include "net_dispatch.hpp"
 #include "pci.hpp"
 #include "serial.hpp"
+#include "tcp_segment.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -142,7 +144,9 @@ struct RxDebugCounters {
 
 DriverState net;
 net_dispatch::NetStack net_stack{};
+net_dispatch::NetDispatchResult rx_dispatch_result{};
 RxDebugCounters rx_debug{};
+bool defer_dispatch_tx = false;
 
 uint64_t align_up(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -164,6 +168,13 @@ bool send_ethernet_frame(
     bool closes_tcp_connection = false,
     size_t connection_index = static_cast<size_t>(-1),
     uint32_t tcp_payload_length = 0
+);
+bool queue_pending_tx(
+    const uint8_t* frame,
+    uint32_t frame_size,
+    bool closes_tcp_connection,
+    size_t connection_index,
+    uint32_t tcp_payload_length
 );
 void flush_pending_tx();
 
@@ -280,6 +291,9 @@ bool setup_queue(VirtQueue* queue, uint16_t index) {
     serial::write(" phys ");
     serial::write_hex(phys);
     serial::write("\n");
+    if (index == QUEUE_RX) {
+        serial::write("virtio-net readiness: rx-queue-initialized\n");
+    }
     return true;
 }
 
@@ -317,6 +331,9 @@ bool setup_rx_buffers() {
     serial::write(" after initial submit\n");
     io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_RX);
     serial::write("virtio-net RX buffers submitted\n");
+    serial::write("virtio-net readiness: rx-buffers-posted count ");
+    serial::write_hex(RX_BUFFER_COUNT);
+    serial::write("\n");
     return true;
 }
 
@@ -331,6 +348,29 @@ void log_mac(const uint8_t* mac) {
 
 void log_mac(ethernet::EthernetMac mac) {
     log_mac(mac.bytes);
+}
+
+void log_decimal_byte(uint32_t value) {
+    if (value >= 100) {
+        serial::write_char(static_cast<char>('0' + ((value / 100) % 10)));
+        serial::write_char(static_cast<char>('0' + ((value / 10) % 10)));
+        serial::write_char(static_cast<char>('0' + (value % 10)));
+    } else if (value >= 10) {
+        serial::write_char(static_cast<char>('0' + ((value / 10) % 10)));
+        serial::write_char(static_cast<char>('0' + (value % 10)));
+    } else {
+        serial::write_char(static_cast<char>('0' + value));
+    }
+}
+
+void log_ipv4_address(ipv4_route::Ipv4Address address) {
+    log_decimal_byte((address.value >> 24) & 0xffu);
+    serial::write(".");
+    log_decimal_byte((address.value >> 16) & 0xffu);
+    serial::write(".");
+    log_decimal_byte((address.value >> 8) & 0xffu);
+    serial::write(".");
+    log_decimal_byte(address.value & 0xffu);
 }
 
 ethernet::EthernetMac local_mac() {
@@ -369,6 +409,35 @@ void log_eth_summary(const uint8_t* frame, uint32_t len) {
         serial::write_hex(len);
         serial::write(" parse_error ");
         serial::write_hex(static_cast<uint64_t>(parse_result));
+        serial::write("\n");
+    }
+}
+
+void log_ipv4_tcp_readiness(const ethernet::EthernetFrameView& parsed) {
+    if (parsed.ethertype != ethernet::ETHERTYPE_IPV4) {
+        return;
+    }
+
+    ipv4_route::Ipv4PacketView packet{};
+    if (ipv4_route::parse_packet(parsed.payload, parsed.payload_length, &packet) != ipv4_route::ParseResult::Ok ||
+        packet.protocol != ipv4_route::IPV4_PROTOCOL_TCP) {
+        return;
+    }
+
+    tcp_segment::ParsedSegment tcp{};
+    if (tcp_segment::parse_segment(packet.payload, packet.payload_length, &tcp) != tcp_segment::ParseResult::Ok) {
+        return;
+    }
+
+    if (tcp.view.dst_port == MOONSHOT_TCP_LISTEN_PORT && tcp.view.flags.syn && !tcp.view.flags.ack) {
+        serial::write("virtio-net TCP SYN received src ");
+        log_ipv4_address(packet.src);
+        serial::write(":");
+        serial::write_hex(tcp.view.src_port);
+        serial::write(" dst ");
+        log_ipv4_address(packet.dst);
+        serial::write(":");
+        serial::write_hex(tcp.view.dst_port);
         serial::write("\n");
     }
 }
@@ -614,6 +683,30 @@ void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
             const bool closes_tcp_connection =
                 action.tcp_kind == tcp_fsm::TcpActionKind::CloseConnection &&
                 action.connection_index < tcp_endpoint::MAX_TCP_CONNECTIONS;
+            serial::write("virtio-net dispatch transmit action ");
+            serial::write(tcp_action_name(action.tcp_kind));
+            serial::write(" frame_index ");
+            serial::write_hex(action.frame_index);
+            serial::write(" frame_count ");
+            serial::write_hex(result.frame_count);
+            serial::write(" frame_size ");
+            serial::write_hex(action.frame_size);
+            if (action.connection_index < tcp_endpoint::MAX_TCP_CONNECTIONS) {
+                serial::write(" conn ");
+                serial::write_hex(action.connection_index);
+            }
+            serial::write("\n");
+            if (defer_dispatch_tx &&
+                queue_pending_tx(
+                    result.frames[action.frame_index].bytes,
+                    action.frame_size,
+                    closes_tcp_connection,
+                    action.connection_index,
+                    static_cast<uint32_t>(action.payload_length)
+                )) {
+                serial::write("virtio-net dispatch transmit deferred from RX\n");
+                continue;
+            }
             send_ethernet_frame(
                 result.frames[action.frame_index].bytes,
                 action.frame_size,
@@ -655,6 +748,8 @@ void handle_net_dispatch_result(const net_dispatch::NetDispatchResult& result) {
                 serial::write(" established");
             }
             serial::write("\n");
+        } else if (action.kind == net_dispatch::NetActionKind::Drop) {
+            serial::write("virtio-net dispatch drop action\n");
         }
     }
 }
@@ -700,6 +795,7 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
     if (ethernet::parse_ethernet_frame(frame, len, &parsed) != ethernet::ParseResult::Ok) {
         return;
     }
+    log_ipv4_tcp_readiness(parsed);
 
     const uint16_t ethertype = parsed.ethertype;
     if (ethertype == MOONSHOT_HTTP_ETHERTYPE || ethertype == MOONSHOT_METRICS_REQUEST_ETHERTYPE) {
@@ -712,16 +808,18 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
     }
 
     if (ethertype == ethernet::ETHERTYPE_ARP) {
-        const net_dispatch::NetDispatchResult result =
-            net_dispatch::net_receive_ethernet_frame(net_stack, frame, len);
-        handle_net_dispatch_result(result);
+        net_dispatch::net_receive_ethernet_frame_into(net_stack, frame, len, rx_dispatch_result);
+        defer_dispatch_tx = true;
+        handle_net_dispatch_result(rx_dispatch_result);
+        defer_dispatch_tx = false;
         return;
     }
 
     if (ethertype == ethernet::ETHERTYPE_IPV4) {
-        const net_dispatch::NetDispatchResult result =
-            net_dispatch::net_receive_ethernet_frame(net_stack, frame, len);
-        handle_net_dispatch_result(result);
+        net_dispatch::net_receive_ethernet_frame_into(net_stack, frame, len, rx_dispatch_result);
+        defer_dispatch_tx = true;
+        handle_net_dispatch_result(rx_dispatch_result);
+        defer_dispatch_tx = false;
         return;
     }
 
@@ -781,9 +879,16 @@ bool send_ethernet_frame(
     size_t connection_index,
     uint32_t tcp_payload_length
 ) {
+    serial::write("virtio-net TX begin frame_size ");
+    serial::write_hex(frame_size);
+    serial::write(" in_flight ");
+    serial::write_hex(net.tx_in_flight ? 1 : 0);
+    serial::write("\n");
     if (!ensure_tx_buffers()) {
+        serial::write("virtio-net TX ensure buffers failed\n");
         return false;
     }
+    serial::write("virtio-net TX buffers ready\n");
 
     if (net.tx_in_flight) {
         if (queue_pending_tx(frame, frame_size, closes_tcp_connection, connection_index, tcp_payload_length)) {
@@ -843,11 +948,15 @@ bool send_ethernet_frame(
     if (tx_size < MIN_ETHERNET_FRAME_SIZE) {
         tx_size = MIN_ETHERNET_FRAME_SIZE;
     }
+    serial::write("virtio-net TX padded size ");
+    serial::write_hex(tx_size);
+    serial::write("\n");
 
     for (uint32_t i = 0; i < tx_size; ++i) {
         net.tx_payload[i] = 0;
     }
     memcpy_local(net.tx_payload, frame, frame_size);
+    serial::write("virtio-net TX payload copied\n");
 
     net.tx.desc[TX_HEADER_DESC].addr = net.tx_header_phys;
     net.tx.desc[TX_HEADER_DESC].len = sizeof(VirtioNetHdr);
@@ -857,6 +966,7 @@ bool send_ethernet_frame(
     net.tx.desc[TX_PAYLOAD_DESC].len = tx_size;
     net.tx.desc[TX_PAYLOAD_DESC].flags = 0;
     net.tx.desc[TX_PAYLOAD_DESC].next = 0;
+    serial::write("virtio-net TX descriptors prepared\n");
 
     if (closes_tcp_connection) {
         const net_dispatch::NetDispatchResult result =
@@ -938,6 +1048,24 @@ void send_dummy_broadcast() {
     }
 }
 
+void send_static_ipv4_announcement() {
+    uint8_t frame[FRAME_BUFFER_SIZE]{};
+    const arp::OutboundEthernetOutput built = arp::build_arp_request_ethernet_frame(
+        local_mac(),
+        MOONSHOT_IPV4_ADDRESS,
+        MOONSHOT_IPV4_ADDRESS,
+        frame,
+        sizeof(frame)
+    );
+    if (built.result != arp::OutboundEthernetResult::Ok) {
+        serial::write("virtio-net static IPv4 ARP announcement build failed\n");
+        return;
+    }
+
+    serial::write("virtio-net readiness: static-ip-announced\n");
+    send_ethernet_frame(frame, static_cast<uint32_t>(built.size));
+}
+
 } // namespace
 
 namespace virtio_net {
@@ -945,6 +1073,7 @@ namespace virtio_net {
 void init() {
     pci::Device device{};
     if (!pci::find_virtio_net(&device)) return;
+    serial::write("virtio-net readiness: device-discovered\n");
 
     const uint32_t bar0 = pci::read_config32(device.bus, device.slot, device.function, PCI_BAR0);
     if ((bar0 & 1u) == 0) {
@@ -999,11 +1128,19 @@ void init() {
     }
 
     net_stack = net_dispatch::make_stack(local_mac(), MOONSHOT_IPV4_ADDRESS, MOONSHOT_TCP_LISTEN_PORT);
+    serial::write("virtio-net readiness: dhcp-disabled-static-ip\n");
+    serial::write("virtio-net readiness: ipv4-configured address ");
+    log_ipv4_address(MOONSHOT_IPV4_ADDRESS);
+    serial::write(" raw ");
+    serial::write_hex(MOONSHOT_IPV4_ADDRESS.value);
+    serial::write("\n");
+    serial::write("virtio-net readiness: arp-ready\n");
 
     io_write8(VIRTIO_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
     log_device_status("virtio-net status after driver-ok");
     net.ready = true;
     serial::write("virtio-net init complete\n");
+    send_static_ipv4_announcement();
     send_dummy_broadcast();
 }
 
