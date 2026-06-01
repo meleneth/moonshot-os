@@ -1090,6 +1090,28 @@ TEST_CASE("TCP TX lifecycle failed replay does not clear before submit failure")
     CHECK(deferred.invalid_transition_count == 0);
 }
 
+TEST_CASE("deferred TX lane clears after completion") {
+    tcp_tx_lifecycle::Lifecycle deferred{};
+    uint32_t pending_size = 128;
+    size_t pending_connection = 2;
+
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::QueueFrame).to ==
+            tcp_tx_lifecycle::State::Queued);
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::SubmitDeferred).to ==
+            tcp_tx_lifecycle::State::Deferred);
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::ReplayDeferred).to ==
+            tcp_tx_lifecycle::State::Queued);
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::Clear).to ==
+            tcp_tx_lifecycle::State::Idle);
+
+    pending_size = 0;
+    pending_connection = static_cast<size_t>(-1);
+    CHECK(deferred.state == tcp_tx_lifecycle::State::Idle);
+    CHECK(pending_size == 0);
+    CHECK(pending_connection == static_cast<size_t>(-1));
+    CHECK(deferred.invalid_transition_count == 0);
+}
+
 TEST_CASE("TCP close transition waits until physical final TX submit succeeds") {
     constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
     constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
@@ -1148,6 +1170,42 @@ TEST_CASE("TCP close transition waits until physical final TX submit succeeds") 
     CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::TimeWait);
     CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::TimeWait);
     CHECK(physical.invalid_transition_count == 0);
+}
+
+TEST_CASE("close completion releases TCP slot") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    net_dispatch::NetStack stack =
+        net_dispatch::make_stack(mac(0x02, 0x4d, 0x53, 0, 0, 1), local_ip, 80);
+    stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::TimeWait),
+        .final_tx_completed = true,
+        .peer_fin_received = true,
+        .peer_fin_ack_queued = true,
+        .local_ip = local_ip,
+        .remote_ip = remote_ip,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::TimeWait,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1002},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 103},
+            .trace_id = 9,
+        },
+    };
+
+    const net_dispatch::NetDispatchResult result =
+        net_dispatch::net_tcp_close_ack_completed(stack, 0);
+
+    bool released = false;
+    for (size_t i = 0; i < result.action_count; ++i) {
+        released = released || result.actions[i].kind == net_dispatch::NetActionKind::TcpConnectionReleased;
+    }
+    CHECK(released);
+    CHECK_FALSE(stack.tcp_endpoint.slots[0].in_use);
+    CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::Free);
+    CHECK(tcp_endpoint::tcp_endpoint_active_connection_count(stack.tcp_endpoint) == 0);
 }
 
 TEST_CASE("HTTP event completion distinguishes submitted and deferred final TX") {

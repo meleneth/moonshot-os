@@ -86,6 +86,7 @@ WaitReason wait_reason(TaskId id);
 bool runnable(TaskId id);
 bool snapshot(TaskId id, TaskSnapshot* out);
 StatsSnapshot stats();
+bool durable_queue_empty();
 void log_summary();
 
 const char* task_state_name(TaskState state);

@@ -42,7 +42,7 @@ KERNEL_CXXFLAGS += -DMOONSHOT_SML_TEST
 KERNEL_EXTRA_DEPS += third_party/sml/include/boost/sml.hpp
 endif
 
-.PHONY: all iso run run-net-rx run-net-http smoke-net-http smoke-net-http-repeat stop-net-http stop-qemu diagnose-net-http probe-net run-metrics run-uefi test clean check-limine
+.PHONY: all iso run run-net-rx run-net-http smoke-net-http smoke-net-http-repeat smoke-net-http-repeat-100 smoke-net-http-repeat-close smoke-net-http-repeat-short-timeout stop-net-http stop-qemu diagnose-net-http probe-net run-metrics run-uefi test clean check-limine
 
 all: $(ISO)
 
@@ -139,6 +139,18 @@ smoke-net-http:
 smoke-net-http-repeat:
 	@echo "Running repeated Moonshot HTTP smoke probe against HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."
 	scripts/net-http.sh repeat-smoke
+
+smoke-net-http-repeat-100:
+	@echo "Running 100-curl Moonshot HTTP smoke probe against HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."
+	CURL_REPEAT_COUNT=100 scripts/net-http.sh repeat-smoke
+
+smoke-net-http-repeat-close:
+	@echo "Running explicit-close Moonshot HTTP smoke probe against HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."
+	scripts/net-http.sh repeat-smoke-close
+
+smoke-net-http-repeat-short-timeout:
+	@echo "Running short-timeout Moonshot HTTP smoke probe against HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."
+	scripts/net-http.sh repeat-smoke-short-timeout
 
 stop-net-http:
 	@echo "Stopping Moonshot HTTP QEMU harness, if running."

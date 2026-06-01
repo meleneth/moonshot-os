@@ -7,6 +7,12 @@
 namespace task_pump {
 namespace {
 
+#ifdef MOONSHOT_TASK_PUMP_EVENT_TRACE
+constexpr bool TRACE_EDGE_EVENTS = true;
+#else
+constexpr bool TRACE_EDGE_EVENTS = false;
+#endif
+
 struct Task {
     TaskId id = INVALID_TASK_ID;
     TaskState state = TaskState::Finished;
@@ -82,6 +88,9 @@ void log_transition(const char* action, TaskId id, WaitReason reason = WaitReaso
 
 void log_event_publish(const Event& event, EventDelivery delivery) {
 #ifdef MOONSHOT_KERNEL_ABI
+    if (delivery != EventDelivery::Durable && !TRACE_EDGE_EVENTS) {
+        return;
+    }
     serial::write("task-pump event published ");
     serial::write(event_kind_name(event.kind));
     serial::write(" delivery ");
@@ -255,11 +264,13 @@ bool publish(Event event, EventDelivery delivery) {
     if (delivery == EventDelivery::DropIfNoWaiter) {
         increment_dropped_no_waiter(event.kind);
 #ifdef MOONSHOT_KERNEL_ABI
-        serial::write("task-pump event dropped no-waiter ");
-        serial::write(event_kind_name(event.kind));
-        serial::write(" delivery ");
-        serial::write(event_delivery_name(delivery));
-        serial::write("\n");
+        if (TRACE_EDGE_EVENTS) {
+            serial::write("task-pump event dropped no-waiter ");
+            serial::write(event_kind_name(event.kind));
+            serial::write(" delivery ");
+            serial::write(event_delivery_name(delivery));
+            serial::write("\n");
+        }
 #endif
         return true;
     }
@@ -353,6 +364,10 @@ bool snapshot(TaskId id, TaskSnapshot* out) {
 
 StatsSnapshot stats() {
     return pump_stats;
+}
+
+bool durable_queue_empty() {
+    return pump_stats.durable_queue_depth == 0;
 }
 
 void log_summary() {

@@ -150,6 +150,25 @@ TEST_CASE("durable EventPortFinish survives before waiter") {
     CHECK(snapshot.kinds[static_cast<size_t>(task_pump::EventKind::EventPortFinish)].delivered_total == 1);
 }
 
+TEST_CASE("completed HTTP request leaves no pending durable event") {
+    task_pump::reset();
+    REQUIRE(task_pump::publish(
+        task_pump::Event{.kind = task_pump::EventKind::HttpRequest, .arg0 = 77},
+        task_pump::EventDelivery::Durable
+    ));
+
+    const task_pump::TaskId task = task_pump::create_task();
+    REQUIRE(task_pump::wait(task, task_pump::WaitReason::HttpRequest));
+    task_pump::Event event{};
+    REQUIRE(task_pump::take_event(task, &event));
+    REQUIRE(task_pump::finish(task));
+
+    const task_pump::StatsSnapshot snapshot = task_pump::stats();
+    CHECK(snapshot.durable_queue_depth == 0);
+    CHECK(task_pump::durable_queue_empty());
+    CHECK(snapshot.durable_queue_high_water == 1);
+}
+
 TEST_CASE("drop-if-no-waiter event still wakes matching waiter") {
     task_pump::reset();
     const task_pump::TaskId task = task_pump::create_task();

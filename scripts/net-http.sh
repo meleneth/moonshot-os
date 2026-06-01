@@ -11,6 +11,8 @@ GUEST_NETMASK="${GUEST_NETMASK:-255.255.255.0}"
 GUEST_GATEWAY="${GUEST_GATEWAY:-10.0.2.2}"
 CURL_TIMEOUT="${CURL_TIMEOUT:-8}"
 CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-2}"
+CURL_SHORT_TIMEOUT="${CURL_SHORT_TIMEOUT:-5}"
+CURL_SHORT_CONNECT_TIMEOUT="${CURL_SHORT_CONNECT_TIMEOUT:-1}"
 SMOKE_LISTENER_WAIT="${SMOKE_LISTENER_WAIT:-5}"
 CURL_REPEAT_COUNT="${CURL_REPEAT_COUNT:-20}"
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
@@ -35,7 +37,7 @@ HARNESS_KILL_LOG="$BUILD_DIR/harness.kill.log"
 
 usage() {
     cat <<EOF
-usage: $0 {start|smoke|repeat-smoke|stop|diagnose}
+usage: $0 {start|smoke|repeat-smoke|repeat-smoke-close|repeat-smoke-short-timeout|stop|diagnose}
 
 Environment:
   HOST_HTTP_PORT=$HOST_HTTP_PORT
@@ -45,6 +47,8 @@ Environment:
   GUEST_GATEWAY=$GUEST_GATEWAY
   CURL_TIMEOUT=$CURL_TIMEOUT
   CURL_CONNECT_TIMEOUT=$CURL_CONNECT_TIMEOUT
+  CURL_SHORT_TIMEOUT=$CURL_SHORT_TIMEOUT
+  CURL_SHORT_CONNECT_TIMEOUT=$CURL_SHORT_CONNECT_TIMEOUT
   SMOKE_LISTENER_WAIT=$SMOKE_LISTENER_WAIT
   CURL_REPEAT_COUNT=$CURL_REPEAT_COUNT
   QEMU_ACCEL=$QEMU_ACCEL
@@ -1309,6 +1313,11 @@ smoke() {
 repeat_smoke() {
     mkdir -p "$BUILD_DIR"
     local url="http://127.0.0.1:$HOST_HTTP_PORT/"
+    local label="${1:-repeat}"
+    local count="${2:-$CURL_REPEAT_COUNT}"
+    local timeout="${3:-$CURL_TIMEOUT}"
+    local connect_timeout="${4:-$CURL_CONNECT_TIMEOUT}"
+    local close_mode="${5:-0}"
     local pid
     pid="$(pid_from_file || true)"
     local qemu_state
@@ -1323,7 +1332,7 @@ repeat_smoke() {
         exit 1
     fi
 
-    echo "Running repeated HTTP smoke probe: count=$CURL_REPEAT_COUNT url=$url"
+    echo "Running repeated HTTP smoke probe: label=$label count=$count url=$url timeout=$timeout connect_timeout=$connect_timeout close_mode=$close_mode"
     echo "Waiting up to ${SMOKE_LISTENER_WAIT}s for HOST_HTTP_PORT=$HOST_HTTP_PORT to listen before repeated curls."
     local listener_status=0
     wait_for_host_listener "$HOST_HTTP_PORT" "$pid" || listener_status=$?
@@ -1343,24 +1352,27 @@ repeat_smoke() {
     fi
 
     local i
-    for ((i = 1; i <= CURL_REPEAT_COUNT; ++i)); do
-        local output="$BUILD_DIR/curl-repeat-$i.out"
+    for ((i = 1; i <= count; ++i)); do
+        local output="$BUILD_DIR/curl-$label-$i.out"
         local http_code
-        echo "repeat curl $i/$CURL_REPEAT_COUNT"
-        http_code="$(curl -sS --fail --max-time "$CURL_TIMEOUT" --connect-timeout "$CURL_CONNECT_TIMEOUT" \
-            -o "$output" -w '%{http_code}' "$url" 2>"$BUILD_DIR/curl-repeat-$i.err")"
+        local -a curl_args=(-sS --fail --max-time "$timeout" --connect-timeout "$connect_timeout" -o "$output" -w '%{http_code}')
+        if [[ "$close_mode" == "1" ]]; then
+            curl_args+=(--no-keepalive -H "Connection: close")
+        fi
+        echo "repeat curl $i/$count label=$label"
+        http_code="$(curl "${curl_args[@]}" "$url" 2>"$BUILD_DIR/curl-$label-$i.err")"
         local status=$?
         if [[ "$status" -ne 0 || "$http_code" != "200" ]]; then
-            echo "FAIL repeated smoke at curl $i: curl_status=$status http_code=${http_code:-none}"
+            echo "FAIL repeated smoke label=$label at curl $i: curl_status=$status http_code=${http_code:-none}"
             print_tail_if_present "curl stdout/body" "$output" 80
-            print_tail_if_present "curl stderr" "$BUILD_DIR/curl-repeat-$i.err" 80
+            print_tail_if_present "curl stderr" "$BUILD_DIR/curl-$label-$i.err" 80
             print_tail_if_present "serial log" "$SERIAL_LOG" 260
             diagnose
             exit 1
         fi
     done
 
-    echo "PASS repeated net-http smoke probe; curls passed: $CURL_REPEAT_COUNT"
+    echo "PASS repeated net-http smoke probe; label=$label curls passed: $count"
 }
 
 cmd="${1:-}"
@@ -1368,7 +1380,9 @@ case "$cmd" in
     start) start ;;
     supervise) supervise ;;
     smoke) smoke ;;
-    repeat-smoke) repeat_smoke ;;
+    repeat-smoke) repeat_smoke repeat "$CURL_REPEAT_COUNT" "$CURL_TIMEOUT" "$CURL_CONNECT_TIMEOUT" 0 ;;
+    repeat-smoke-close) repeat_smoke explicit-close 20 "$CURL_TIMEOUT" "$CURL_CONNECT_TIMEOUT" 1 ;;
+    repeat-smoke-short-timeout) repeat_smoke short-timeout 20 "$CURL_SHORT_TIMEOUT" "$CURL_SHORT_CONNECT_TIMEOUT" 0 ;;
     stop) stop_all ;;
     diagnose) diagnose ;;
     *) usage; exit 2 ;;

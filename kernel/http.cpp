@@ -62,6 +62,47 @@ char line_buffer[http_ingress::REQUEST_LINE_BUFFER_SIZE]{};
 
 void pump_serial_ingress();
 
+void check_completed_http_invariants(const char* context) {
+    const task_pump::StatsSnapshot pump_stats = task_pump::stats();
+    const task_pump::EventKindStats& http_request_stats =
+        pump_stats.kinds[static_cast<size_t>(task_pump::EventKind::HttpRequest)];
+    const uint64_t pending_http_requests =
+        http_request_stats.published_total >= http_request_stats.delivered_total
+            ? http_request_stats.published_total - http_request_stats.delivered_total
+            : 0;
+    if (pump_stats.durable_queue_depth == pending_http_requests) {
+        if (pump_stats.durable_queue_depth != 0) {
+            serial::write("HTTP durable queue carries next request context ");
+            serial::write(context != nullptr ? context : "(null)");
+            serial::write(" depth ");
+            serial::write_hex(pump_stats.durable_queue_depth);
+            serial::write(" high_water ");
+            serial::write_hex(pump_stats.durable_queue_high_water);
+            serial::write("\n");
+        }
+        return;
+    }
+
+    if (pump_stats.durable_queue_depth != 0) {
+        serial::write("invariant failure HTTP durable queue not empty context ");
+        serial::write(context != nullptr ? context : "(null)");
+        serial::write(" depth ");
+        serial::write_hex(pump_stats.durable_queue_depth);
+        serial::write(" high_water ");
+        serial::write_hex(pump_stats.durable_queue_high_water);
+        serial::write(" pending_http_requests ");
+        serial::write_hex(pending_http_requests);
+        serial::write("\n");
+    }
+}
+
+void log_completed_http_summary(const char* context) {
+    check_completed_http_invariants(context);
+    task_pump::log_summary();
+    virtio_net::log_cleanup_summary(context);
+    stack_observability::log_report("eventport-finish-after");
+}
+
 void wait_for_task_event(task_pump::WaitReason reason, bool pump_serial) {
     const task_pump::TaskId task = task_pump::create_task();
     if (task == task_pump::INVALID_TASK_ID || !task_pump::wait(task, reason)) {
@@ -527,8 +568,7 @@ uint64_t handle_event_finish(uint64_t event_id) {
     event_finish_pending = false;
     completed_event_id = 0;
     serial::write("EventPort finished HTTP request event\n");
-    task_pump::log_summary();
-    stack_observability::log_report("eventport-finish-after");
+    log_completed_http_summary("eventport-finish");
     return moonshot::OK;
 }
 
@@ -827,8 +867,7 @@ void network_response_tx_completed(size_t connection_index) {
         }, task_pump::EventDelivery::Durable);
         serial::write("HTTP deferred response TX completed; finishing event\n");
         serial::write("EventPort finished HTTP request event\n");
-        task_pump::log_summary();
-        stack_observability::log_report("eventport-finish-after");
+        log_completed_http_summary("network-tx-complete");
         return;
     }
 
