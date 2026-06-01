@@ -263,6 +263,7 @@ void apply_lifecycle_transition(TcpConnectionSlot& slot, const tcp_fsm::TcpActio
     if (action.from == tcp_fsm::TcpConnectionState::Established &&
         action.to == tcp_fsm::TcpConnectionState::CloseWait) {
         apply_lifecycle_event(slot, tcp_lifecycle::events::PeerFinReceived{});
+        tcp_endpoint_note_peer_fin_received(slot);
         return;
     }
     if ((action.from == tcp_fsm::TcpConnectionState::Established &&
@@ -344,6 +345,42 @@ TcpEndpoint make_endpoint(ipv4_route::Ipv4Address local_ip, uint16_t listen_port
     };
 }
 
+tcp_release_lifecycle::Transition tcp_endpoint_note_final_tx_queued(TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::on_final_tx_queued(slot.release_lifecycle);
+}
+
+tcp_release_lifecycle::Transition tcp_endpoint_note_final_tx_completed(TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::on_final_tx_completed(slot.release_lifecycle);
+}
+
+tcp_release_lifecycle::Transition tcp_endpoint_note_peer_fin_received(TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::on_peer_fin_received(slot.release_lifecycle);
+}
+
+tcp_release_lifecycle::Transition tcp_endpoint_note_peer_final_ack_received(TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::on_peer_final_ack_received(slot.release_lifecycle);
+}
+
+tcp_release_lifecycle::Transition tcp_endpoint_note_close_ack_queued(TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::on_close_ack_queued(slot.release_lifecycle);
+}
+
+tcp_release_lifecycle::Transition tcp_endpoint_note_close_ack_completed(TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::on_close_ack_completed(slot.release_lifecycle);
+}
+
+bool tcp_endpoint_slot_can_release(TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::can_release(slot.release_lifecycle);
+}
+
+bool tcp_endpoint_slot_can_queue_close_ack(const TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::can_queue_close_ack(slot.release_lifecycle);
+}
+
+bool tcp_endpoint_slot_close_ack_pending(const TcpConnectionSlot& slot) {
+    return tcp_release_lifecycle::close_ack_tx_pending(slot.release_lifecycle);
+}
+
 TcpEndpointResult tcp_endpoint_receive(
     TcpEndpoint& endpoint,
     const ipv4_route::Ipv4PacketView& packet,
@@ -373,20 +410,15 @@ TcpEndpointResult tcp_endpoint_receive(
             }
         }
         if (peer_acked_our_fin) {
-            slot.peer_final_ack_seen = true;
+            if (slot.lifecycle.state == tcp_lifecycle::SlotState::LastAck) {
+                tcp_endpoint_note_peer_final_ack_received(slot);
+            }
         }
         if (has_action(step, tcp_fsm::TcpActionKind::SendCloseAck)) {
-            slot.peer_fin_received = true;
+            tcp_endpoint_note_peer_fin_received(slot);
         }
-        const bool passive_close_acknowledged =
-            slot.connection.state == tcp_fsm::TcpConnectionState::LastAck &&
-            slot.peer_final_ack_seen;
-        const bool active_close_acknowledged =
-            slot.connection.state == tcp_fsm::TcpConnectionState::TimeWait &&
-            slot.peer_fin_ack_completed;
         if (has_action(step, tcp_fsm::TcpActionKind::CloseConnection) &&
-            slot.final_tx_completed &&
-            (active_close_acknowledged || passive_close_acknowledged)) {
+            tcp_endpoint_slot_can_release(slot)) {
             if (tcp_endpoint_release_connection(endpoint, existing, TcpReleaseReason::FinalTxComplete)) {
                 result.released_connection = true;
                 result.release_reason = TcpReleaseReason::FinalTxComplete;
@@ -411,13 +443,9 @@ TcpEndpointResult tcp_endpoint_receive(
     endpoint.slots[slot_index] = TcpConnectionSlot{
         .in_use = true,
         .lifecycle = {},
+        .release_lifecycle = {},
         .age_ticks = 0,
         .last_activity_tick = 0,
-        .final_tx_completed = false,
-        .peer_final_ack_seen = false,
-        .peer_fin_received = false,
-        .peer_fin_ack_queued = false,
-        .peer_fin_ack_completed = false,
         .last_event = tcp_fsm::TcpActionKind::Drop,
         .local_ip = packet.dst,
         .remote_ip = packet.src,
@@ -448,6 +476,21 @@ bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_in
         return false;
     }
     TcpConnectionSlot& slot = endpoint.slots[connection_index];
+    if (reason == TcpReleaseReason::ResetReceived || reason == TcpReleaseReason::TxAbort) {
+        tcp_release_lifecycle::on_reset_or_failure(slot.release_lifecycle);
+    } else if (reason == TcpReleaseReason::SynReceivedTimeout) {
+        tcp_release_lifecycle::on_timeout_expired(slot.release_lifecycle);
+    } else if (reason == TcpReleaseReason::FinalTxComplete) {
+        if (!tcp_endpoint_slot_can_release(slot)) {
+            return false;
+        }
+        tcp_release_lifecycle::on_release_requested(slot.release_lifecycle);
+    } else {
+        tcp_release_lifecycle::on_release_requested(slot.release_lifecycle);
+    }
+    if (!tcp_release_lifecycle::can_release(slot.release_lifecycle)) {
+        return false;
+    }
     if (slot.lifecycle.state != tcp_lifecycle::SlotState::Releasing) {
         tcp_lifecycle::Transition transition{};
         if (reason == TcpReleaseReason::ResetReceived) {

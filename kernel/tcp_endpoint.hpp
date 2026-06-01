@@ -3,6 +3,7 @@
 #include "ipv4_route.hpp"
 #include "tcp_fsm.hpp"
 #include "tcp_lifecycle.hpp"
+#include "tcp_release_lifecycle.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -73,13 +74,9 @@ struct PacketBuildOutput {
 struct TcpConnectionSlot {
     bool in_use = false;
     tcp_lifecycle::SlotLifecycle lifecycle;
+    tcp_release_lifecycle::Lifecycle release_lifecycle;
     uint64_t age_ticks = 0;
     uint64_t last_activity_tick = 0;
-    bool final_tx_completed = false;
-    bool peer_final_ack_seen = false;
-    bool peer_fin_received = false;
-    bool peer_fin_ack_queued = false;
-    bool peer_fin_ack_completed = false;
     tcp_fsm::TcpActionKind last_event = tcp_fsm::TcpActionKind::Drop;
     ipv4_route::Ipv4Address local_ip;
     ipv4_route::Ipv4Address remote_ip;
@@ -102,6 +99,15 @@ TcpEndpointResult tcp_endpoint_receive(
 
 bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index);
 bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_index, TcpReleaseReason reason);
+tcp_release_lifecycle::Transition tcp_endpoint_note_final_tx_queued(TcpConnectionSlot& slot);
+tcp_release_lifecycle::Transition tcp_endpoint_note_final_tx_completed(TcpConnectionSlot& slot);
+tcp_release_lifecycle::Transition tcp_endpoint_note_peer_fin_received(TcpConnectionSlot& slot);
+tcp_release_lifecycle::Transition tcp_endpoint_note_peer_final_ack_received(TcpConnectionSlot& slot);
+tcp_release_lifecycle::Transition tcp_endpoint_note_close_ack_queued(TcpConnectionSlot& slot);
+tcp_release_lifecycle::Transition tcp_endpoint_note_close_ack_completed(TcpConnectionSlot& slot);
+bool tcp_endpoint_slot_can_release(TcpConnectionSlot& slot);
+bool tcp_endpoint_slot_can_queue_close_ack(const TcpConnectionSlot& slot);
+bool tcp_endpoint_slot_close_ack_pending(const TcpConnectionSlot& slot);
 size_t tcp_endpoint_active_connection_count(const TcpEndpoint& endpoint);
 size_t tcp_endpoint_tick(TcpEndpoint& endpoint);
 template <class Event>

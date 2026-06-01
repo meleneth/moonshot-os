@@ -678,6 +678,12 @@ NetDispatchResult net_tcp_final_tx_submitted(
     if (has_action(close, tcp_fsm::TcpActionKind::Drop)) {
         return result;
     }
+    const tcp_release_lifecycle::Transition release_queued =
+        tcp_endpoint::tcp_endpoint_note_final_tx_queued(slot);
+    if (!release_queued.valid) {
+        emit_drop(result);
+        return result;
+    }
     const tcp_lifecycle::Transition queued = tcp_endpoint::tcp_endpoint_apply_lifecycle_event(
         stack.tcp_endpoint,
         connection_index,
@@ -708,7 +714,7 @@ NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_
         return result;
     }
 
-    slot.final_tx_completed = true;
+    tcp_endpoint::tcp_endpoint_note_final_tx_completed(slot);
     emit_tcp_lifecycle_action(
         result,
         NetActionKind::ObserveTransition,
@@ -717,13 +723,7 @@ NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_
         slot.connection.state,
         connection_index
     );
-    const bool active_close_acknowledged =
-        slot.lifecycle.state == tcp_lifecycle::SlotState::TimeWait &&
-        slot.peer_fin_ack_completed;
-    const bool passive_close_acknowledged =
-        slot.lifecycle.state == tcp_lifecycle::SlotState::LastAck &&
-        slot.peer_final_ack_seen;
-    if ((active_close_acknowledged || passive_close_acknowledged) &&
+    if (tcp_endpoint::tcp_endpoint_slot_can_release(slot) &&
         tcp_endpoint::tcp_endpoint_release_connection(
             stack.tcp_endpoint,
             connection_index,
@@ -752,12 +752,12 @@ NetDispatchResult net_tcp_close_ack_submitted(NetStack& stack, size_t connection
     tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[connection_index];
     if (!slot.in_use ||
         slot.lifecycle.state != tcp_lifecycle::SlotState::TimeWait ||
-        !slot.peer_fin_received) {
+        !tcp_endpoint::tcp_endpoint_slot_can_queue_close_ack(slot)) {
         emit_drop(result);
         return result;
     }
 
-    slot.peer_fin_ack_queued = true;
+    tcp_endpoint::tcp_endpoint_note_close_ack_queued(slot);
     emit_tcp_lifecycle_action(
         result,
         NetActionKind::ObserveTransition,
@@ -779,12 +779,12 @@ NetDispatchResult net_tcp_close_ack_completed(NetStack& stack, size_t connection
     tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[connection_index];
     if (!slot.in_use ||
         slot.lifecycle.state != tcp_lifecycle::SlotState::TimeWait ||
-        !slot.peer_fin_ack_queued) {
+        !tcp_endpoint::tcp_endpoint_slot_close_ack_pending(slot)) {
         emit_drop(result);
         return result;
     }
 
-    slot.peer_fin_ack_completed = true;
+    tcp_endpoint::tcp_endpoint_note_close_ack_completed(slot);
     emit_tcp_lifecycle_action(
         result,
         NetActionKind::ObserveTransition,
@@ -793,7 +793,7 @@ NetDispatchResult net_tcp_close_ack_completed(NetStack& stack, size_t connection
         slot.connection.state,
         connection_index
     );
-    if (slot.final_tx_completed &&
+    if (tcp_endpoint::tcp_endpoint_slot_can_release(slot) &&
         tcp_endpoint::tcp_endpoint_release_connection(
             stack.tcp_endpoint,
             connection_index,

@@ -27,6 +27,7 @@ add_executable(moonshot_http_pure_tests
     kernel/metrics.cpp
     kernel/net_dispatch.cpp
     kernel/tcp_lifecycle.cpp
+    kernel/tcp_release_lifecycle.cpp
     kernel/tcp_tx_lifecycle.cpp
     kernel/tcp_endpoint.cpp
     kernel/tcp_fsm.cpp
@@ -47,6 +48,21 @@ target_link_libraries(moonshot_http_pure_tests PRIVATE Catch2::Catch2WithMain)
 list(APPEND CMAKE_MODULE_PATH "${Catch2_SOURCE_DIR}/extras")
 include(Catch)
 catch_discover_tests(moonshot_http_pure_tests)
+
+add_executable(moonshot_tcp_release_lifecycle_tests
+    tests/tcp_release_lifecycle_tests.cpp
+    kernel/tcp_release_lifecycle.cpp
+)
+
+target_compile_features(moonshot_tcp_release_lifecycle_tests PRIVATE cxx_std_20)
+target_compile_options(moonshot_tcp_release_lifecycle_tests PRIVATE -Wall -Wextra)
+target_include_directories(moonshot_tcp_release_lifecycle_tests PRIVATE
+    kernel
+    third_party/sml/include
+)
+target_link_libraries(moonshot_tcp_release_lifecycle_tests PRIVATE Catch2::Catch2WithMain)
+
+catch_discover_tests(moonshot_tcp_release_lifecycle_tests)
 
 add_executable(moonshot_progress_tests
     tests/progress_tests.cpp

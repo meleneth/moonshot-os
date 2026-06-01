@@ -99,6 +99,10 @@ tcp_lifecycle::SlotLifecycle tcp_slot_lifecycle(tcp_fsm::TcpConnectionState stat
     return lifecycle;
 }
 
+tcp_release_lifecycle::Lifecycle tcp_release_state(tcp_release_lifecycle::State state) {
+    return tcp_release_lifecycle::Lifecycle{.state = state};
+}
+
 ethernet::EthernetMac mac(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e, uint8_t f) {
     return ethernet::EthernetMac{{a, b, c, d, e, f}};
 }
@@ -602,6 +606,7 @@ TEST_CASE("TCP HTTP response payload can carry generated content length") {
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+        .release_lifecycle = {},
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -663,6 +668,7 @@ TEST_CASE("TCP HTTP response payload preserves explicit content length") {
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+        .release_lifecycle = {},
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -1127,6 +1133,7 @@ TEST_CASE("TCP close transition waits until physical final TX submit succeeds") 
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+        .release_lifecycle = {},
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -1180,9 +1187,7 @@ TEST_CASE("close completion releases TCP slot") {
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::TimeWait),
-        .final_tx_completed = true,
-        .peer_fin_received = true,
-        .peer_fin_ack_queued = true,
+        .release_lifecycle = tcp_release_state(tcp_release_lifecycle::State::CloseAckTxPending),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -1327,6 +1332,7 @@ TEST_CASE("TCP endpoint payload on established connection emits readable event a
     endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+        .release_lifecycle = {},
         .local_ip = local,
         .remote_ip = remote,
         .connection = tcp_fsm::TcpConnection{
@@ -1386,6 +1392,7 @@ TEST_CASE("TCP endpoint unmatched non-SYN to listening port emits reset") {
     endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+        .release_lifecycle = {},
         .local_ip = local,
         .remote_ip = remote_a,
         .connection = tcp_fsm::TcpConnection{
@@ -1450,6 +1457,7 @@ TEST_CASE("TCP endpoint full connection table returns no-capacity deterministica
         endpoint.slots[i] = tcp_endpoint::TcpConnectionSlot{
             .in_use = true,
             .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+            .release_lifecycle = {},
             .local_ip = local,
             .remote_ip = ipv4_route::Ipv4Address{.value = static_cast<uint32_t>(0x0a000202 + i)},
             .connection = tcp_fsm::TcpConnection{
@@ -2960,6 +2968,7 @@ TEST_CASE("Net dispatch sends TCP payload on established connection with resolve
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+        .release_lifecycle = {},
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -3015,6 +3024,7 @@ TEST_CASE("Net dispatch final TCP response is released only after TX completion"
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::CloseWait),
+        .release_lifecycle = tcp_release_state(tcp_release_lifecycle::State::AwaitingFinalTx),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -3072,7 +3082,10 @@ TEST_CASE("Net dispatch final TCP response is released only after TX completion"
     const net_dispatch::NetDispatchResult completed =
         net_dispatch::net_tcp_final_tx_completed(stack, 0);
     CHECK(stack.tcp_endpoint.slots[0].in_use);
-    CHECK(stack.tcp_endpoint.slots[0].final_tx_completed);
+    CHECK(
+        stack.tcp_endpoint.slots[0].release_lifecycle.state ==
+        tcp_release_lifecycle::State::AwaitingPeerFinalAck
+    );
     bool observed_wait = false;
     for (size_t i = 0; i < completed.action_count; ++i) {
         observed_wait = observed_wait ||
@@ -3110,6 +3123,7 @@ TEST_CASE("Net dispatch failed final TX submission does not release connection")
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::CloseWait),
+        .release_lifecycle = tcp_release_state(tcp_release_lifecycle::State::AwaitingFinalTx),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -3139,7 +3153,7 @@ TEST_CASE("Active TCP close ACKs peer FIN before releasing slot") {
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::TimeWait),
-        .final_tx_completed = true,
+        .release_lifecycle = tcp_release_state(tcp_release_lifecycle::State::AwaitingPeerFin),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -3161,7 +3175,10 @@ TEST_CASE("Active TCP close ACKs peer FIN before releasing slot") {
         tcp_endpoint::tcp_endpoint_receive(stack.tcp_endpoint, tcp_endpoint_packet(remote_ip, local_ip), ack_only);
     CHECK_FALSE(acknowledged.released_connection);
     CHECK(stack.tcp_endpoint.slots[0].in_use);
-    CHECK(stack.tcp_endpoint.slots[0].peer_final_ack_seen);
+    CHECK(
+        stack.tcp_endpoint.slots[0].release_lifecycle.state ==
+        tcp_release_lifecycle::State::AwaitingPeerFin
+    );
 
     const tcp_fsm::TcpSegmentView fin_ack = tcp_fsm_segment(
         tcp_fsm::TcpSeq{.value = 0x2000},
@@ -3248,7 +3265,10 @@ TEST_CASE("Repeated short TCP HTTP responses reuse connection slots after close"
             net_dispatch::net_tcp_final_tx_completed(stack, 0);
         REQUIRE(completed.action_count >= 1);
         CHECK(stack.tcp_endpoint.slots[0].in_use);
-        CHECK(stack.tcp_endpoint.slots[0].final_tx_completed);
+        CHECK(
+            stack.tcp_endpoint.slots[0].release_lifecycle.state ==
+            tcp_release_lifecycle::State::AwaitingPeerFin
+        );
 
         tcp_fsm::TcpSegmentView final_ack = tcp_fsm_segment(
             tcp_fsm::seq_add(syn_seq, 1),
@@ -3330,7 +3350,10 @@ TEST_CASE("Burst TCP HTTP responses return to zero active connection slots") {
         }
         CHECK(observed_complete);
         CHECK(stack.tcp_endpoint.slots[i].in_use);
-        CHECK(stack.tcp_endpoint.slots[i].final_tx_completed);
+        CHECK(
+            stack.tcp_endpoint.slots[i].release_lifecycle.state ==
+            tcp_release_lifecycle::State::AwaitingPeerFin
+        );
     }
     for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
         tcp_fsm::TcpSegmentView final_ack = tcp_fsm_segment(
@@ -3384,6 +3407,7 @@ TEST_CASE("Closed TCP slots are not counted as allocated and are released by inv
     endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Closed),
+        .release_lifecycle = {},
         .local_ip = local,
         .remote_ip = remote,
         .connection = tcp_fsm::TcpConnection{
@@ -3409,6 +3433,7 @@ TEST_CASE("Aborted final TCP TX releases the slot through canonical release path
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::LastAck),
+        .release_lifecycle = tcp_release_state(tcp_release_lifecycle::State::FinalTxPendingAfterPeerFin),
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
@@ -3441,6 +3466,7 @@ TEST_CASE("Net dispatch TCP payload send rejects wrong state and oversized paylo
     stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
         .in_use = true,
         .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::SynReceived),
+        .release_lifecycle = {},
         .local_ip = local_ip,
         .remote_ip = remote_ip,
         .connection = tcp_fsm::TcpConnection{
