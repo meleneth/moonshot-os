@@ -62,7 +62,7 @@ char line_buffer[http_ingress::REQUEST_LINE_BUFFER_SIZE]{};
 
 void pump_serial_ingress();
 
-void check_completed_http_invariants(const char* context) {
+void check_http_completion_invariants(const char* context) {
     const task_pump::StatsSnapshot pump_stats = task_pump::stats();
     const task_pump::EventKindStats& http_request_stats =
         pump_stats.kinds[static_cast<size_t>(task_pump::EventKind::HttpRequest)];
@@ -70,16 +70,9 @@ void check_completed_http_invariants(const char* context) {
         http_request_stats.published_total >= http_request_stats.delivered_total
             ? http_request_stats.published_total - http_request_stats.delivered_total
             : 0;
+    // HTTP completion may race with the next request's durable HttpRequest
+    // event. Anything else left durable after completion is a cleanup bug.
     if (pump_stats.durable_queue_depth == pending_http_requests) {
-        if (pump_stats.durable_queue_depth != 0) {
-            serial::write("HTTP durable queue carries next request context ");
-            serial::write(context != nullptr ? context : "(null)");
-            serial::write(" depth ");
-            serial::write_hex(pump_stats.durable_queue_depth);
-            serial::write(" high_water ");
-            serial::write_hex(pump_stats.durable_queue_high_water);
-            serial::write("\n");
-        }
         return;
     }
 
@@ -96,8 +89,8 @@ void check_completed_http_invariants(const char* context) {
     }
 }
 
-void log_completed_http_summary(const char* context) {
-    check_completed_http_invariants(context);
+void log_http_completion_summary(const char* context) {
+    check_http_completion_invariants(context);
     task_pump::log_summary();
     virtio_net::log_cleanup_summary(context);
     stack_observability::log_report("eventport-finish-after");
@@ -568,7 +561,7 @@ uint64_t handle_event_finish(uint64_t event_id) {
     event_finish_pending = false;
     completed_event_id = 0;
     serial::write("EventPort finished HTTP request event\n");
-    log_completed_http_summary("eventport-finish");
+    log_http_completion_summary("eventport-finish");
     return moonshot::OK;
 }
 
@@ -867,7 +860,7 @@ void network_response_tx_completed(size_t connection_index) {
         }, task_pump::EventDelivery::Durable);
         serial::write("HTTP deferred response TX completed; finishing event\n");
         serial::write("EventPort finished HTTP request event\n");
-        log_completed_http_summary("network-tx-complete");
+        log_http_completion_summary("network-tx-complete");
         return;
     }
 

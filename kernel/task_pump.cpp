@@ -12,6 +12,11 @@ constexpr bool TRACE_EDGE_EVENTS = true;
 #else
 constexpr bool TRACE_EDGE_EVENTS = false;
 #endif
+#ifdef MOONSHOT_TASK_PUMP_TASK_TRACE
+constexpr bool TRACE_TASK_TRANSITIONS = true;
+#else
+constexpr bool TRACE_TASK_TRANSITIONS = false;
+#endif
 
 struct Task {
     TaskId id = INVALID_TASK_ID;
@@ -70,6 +75,10 @@ void observe_durable_depth() {
 
 void log_transition(const char* action, TaskId id, WaitReason reason = WaitReason::None) {
 #ifdef MOONSHOT_KERNEL_ABI
+    const bool failed = action != nullptr && action[0] == 'f' && action[1] == 'a';
+    if (!TRACE_TASK_TRANSITIONS && !failed) {
+        return;
+    }
     serial::write("task-pump task ");
     serial::write_hex(id);
     serial::write(" ");
@@ -88,7 +97,7 @@ void log_transition(const char* action, TaskId id, WaitReason reason = WaitReaso
 
 void log_event_publish(const Event& event, EventDelivery delivery) {
 #ifdef MOONSHOT_KERNEL_ABI
-    if (delivery != EventDelivery::Durable && !TRACE_EDGE_EVENTS) {
+    if (!TRACE_EDGE_EVENTS) {
         return;
     }
     serial::write("task-pump event published ");
@@ -275,11 +284,13 @@ bool publish(Event event, EventDelivery delivery) {
         return true;
     }
 #ifdef MOONSHOT_KERNEL_ABI
-    serial::write("task-pump event queued no-waiter ");
-    serial::write(event_kind_name(event.kind));
-    serial::write(" delivery ");
-    serial::write(event_delivery_name(delivery));
-    serial::write("\n");
+    if (TRACE_EDGE_EVENTS) {
+        serial::write("task-pump event queued no-waiter ");
+        serial::write(event_kind_name(event.kind));
+        serial::write(" delivery ");
+        serial::write(event_delivery_name(delivery));
+        serial::write("\n");
+    }
 #endif
     const bool queued = delivery == EventDelivery::CoalesceIfNoWaiter
         ? coalesce_event(event, delivery)

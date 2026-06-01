@@ -67,7 +67,6 @@ constexpr bool NET_PACKET_TRACE = true;
 #else
 constexpr bool NET_PACKET_TRACE = false;
 #endif
-constexpr bool VERBOSE_RX_DIAGNOSTICS = NET_PACKET_TRACE;
 constexpr uint64_t RX_SUMMARY_LOG_INTERVAL = 64;
 
 struct [[gnu::packed]] VirtqDesc {
@@ -143,7 +142,7 @@ struct DriverState {
     uint32_t pending_tx_payload_length = 0;
 };
 
-struct RxDebugCounters {
+struct RxCounters {
     uint64_t rx_poll_calls_total;
     uint64_t rx_interrupt_notifications_total;
     uint64_t rx_descriptor_chains_total;
@@ -180,7 +179,7 @@ struct TcpSlotSnapshot {
 DriverState net;
 net_dispatch::NetStack net_stack{};
 net_dispatch::NetDispatchResult rx_dispatch_result{};
-RxDebugCounters rx_debug{};
+RxCounters rx_counters{};
 bool defer_dispatch_tx = false;
 
 const char* tcp_state_name(tcp_fsm::TcpConnectionState state);
@@ -238,19 +237,19 @@ void io_write32(uint16_t offset, uint32_t value) {
     arch::x86_64::outl(static_cast<uint16_t>(net.io_base + offset), value);
 }
 
-void log_rx_debug_summary() {
+void log_rx_counters_summary() {
     serial::write("virtio-net RX counters completions ");
-    serial::write_hex(rx_debug.rx_completions_total);
+    serial::write_hex(rx_counters.rx_completions_total);
     serial::write(" bytes ");
-    serial::write_hex(rx_debug.rx_bytes_total);
+    serial::write_hex(rx_counters.rx_bytes_total);
     serial::write(" parse_ok ");
-    serial::write_hex(rx_debug.rx_ethernet_parse_ok_total);
+    serial::write_hex(rx_counters.rx_ethernet_parse_ok_total);
     serial::write(" parse_err ");
-    serial::write_hex(rx_debug.rx_ethernet_parse_error_total);
+    serial::write_hex(rx_counters.rx_ethernet_parse_error_total);
     serial::write(" ipv4 ");
-    serial::write_hex(rx_debug.rx_ipv4_total);
+    serial::write_hex(rx_counters.rx_ipv4_total);
     serial::write(" arp ");
-    serial::write_hex(rx_debug.rx_arp_total);
+    serial::write_hex(rx_counters.rx_arp_total);
     serial::write("\n");
 }
 
@@ -345,7 +344,7 @@ void submit_rx_buffer(uint16_t desc_id) {
     rx.desc[desc_id].next = 0;
     rx.avail->ring[rx.avail->idx % rx.size] = desc_id;
     rx.avail->idx = static_cast<uint16_t>(rx.avail->idx + 1);
-    if constexpr (VERBOSE_RX_DIAGNOSTICS) {
+    if constexpr (NET_PACKET_TRACE) {
         serial::write("virtio-net RX resubmit desc ");
         serial::write_hex(desc_id);
         serial::write(" avail_idx ");
@@ -516,8 +515,8 @@ void log_eth_summary(const uint8_t* frame, uint32_t len) {
     ethernet::EthernetFrameView parsed{};
     const ethernet::ParseResult parse_result = ethernet::parse_ethernet_frame(frame, len, &parsed);
     if (parse_result == ethernet::ParseResult::Ok) {
-        ++rx_debug.rx_ethernet_parse_ok_total;
-        if constexpr (VERBOSE_RX_DIAGNOSTICS) {
+        ++rx_counters.rx_ethernet_parse_ok_total;
+        if constexpr (NET_PACKET_TRACE) {
             serial::write("virtio-net RX frame len ");
             serial::write_hex(len);
             serial::write(" dst ");
@@ -529,12 +528,12 @@ void log_eth_summary(const uint8_t* frame, uint32_t len) {
             serial::write("\n");
         }
         if (parsed.ethertype == ethernet::ETHERTYPE_IPV4) {
-            ++rx_debug.rx_ipv4_total;
+            ++rx_counters.rx_ipv4_total;
         } else if (parsed.ethertype == ethernet::ETHERTYPE_ARP) {
-            ++rx_debug.rx_arp_total;
+            ++rx_counters.rx_arp_total;
         }
     } else {
-        ++rx_debug.rx_ethernet_parse_error_total;
+        ++rx_counters.rx_ethernet_parse_error_total;
         serial::write("virtio-net RX frame len ");
         serial::write_hex(len);
         serial::write(" parse_error ");
@@ -686,7 +685,7 @@ void log_tcp_dispatch_before(
     const size_t existing = find_matching_tcp_slot(net_stack.tcp_endpoint, packet, tcp.view);
     const size_t free_slot = find_free_tcp_slot(net_stack.tcp_endpoint);
     serial::write("virtio-net TCP dispatch probe before rx_frame ");
-    serial::write_hex(rx_debug.rx_raw_ethernet_frames_total);
+    serial::write_hex(rx_counters.rx_raw_ethernet_frames_total);
     serial::write(" src ");
     log_ipv4_address(packet.src);
     serial::write(":");
@@ -752,7 +751,7 @@ void log_tcp_dispatch_after(
 
     const size_t after_match = find_matching_tcp_slot(net_stack.tcp_endpoint, packet, tcp.view);
     serial::write("virtio-net TCP dispatch probe after rx_frame ");
-    serial::write_hex(rx_debug.rx_raw_ethernet_frames_total);
+    serial::write_hex(rx_counters.rx_raw_ethernet_frames_total);
     serial::write(" actions ");
     serial::write_hex(result.action_count);
     serial::write(" frames ");
@@ -805,45 +804,45 @@ void log_tcp_dispatch_after(
 }
 
 void accumulate_rx_boundary(const net_dispatch::RxBoundaryCounters& counters) {
-    rx_debug.rx_boundary_ethernet_frames_total += counters.ethernet_frames;
-    rx_debug.rx_boundary_ethernet_parse_failures_total += counters.ethernet_parse_failures;
-    rx_debug.rx_boundary_ipv4_packets_total += counters.ipv4_packets;
-    rx_debug.rx_boundary_ipv4_parse_failures_total += counters.ipv4_parse_failures;
-    rx_debug.rx_boundary_tcp_segments_total += counters.tcp_segments;
-    rx_debug.rx_boundary_tcp_parse_failures_total += counters.tcp_parse_failures;
-    rx_debug.rx_boundary_tcp_syn_segments_total += counters.tcp_syn_segments;
-    rx_debug.rx_boundary_tcp_non_syn_segments_total += counters.tcp_non_syn_segments;
-    rx_debug.rx_boundary_tcp_syn_delivered_total += counters.tcp_syn_delivered;
-    rx_debug.rx_boundary_drops_total += counters.drops;
+    rx_counters.rx_boundary_ethernet_frames_total += counters.ethernet_frames;
+    rx_counters.rx_boundary_ethernet_parse_failures_total += counters.ethernet_parse_failures;
+    rx_counters.rx_boundary_ipv4_packets_total += counters.ipv4_packets;
+    rx_counters.rx_boundary_ipv4_parse_failures_total += counters.ipv4_parse_failures;
+    rx_counters.rx_boundary_tcp_segments_total += counters.tcp_segments;
+    rx_counters.rx_boundary_tcp_parse_failures_total += counters.tcp_parse_failures;
+    rx_counters.rx_boundary_tcp_syn_segments_total += counters.tcp_syn_segments;
+    rx_counters.rx_boundary_tcp_non_syn_segments_total += counters.tcp_non_syn_segments;
+    rx_counters.rx_boundary_tcp_syn_delivered_total += counters.tcp_syn_delivered;
+    rx_counters.rx_boundary_drops_total += counters.drops;
 }
 
 void log_rx_boundary_counters(const char* context, const net_dispatch::RxBoundaryCounters& frame) {
     serial::write("virtio-net RX boundary ");
     serial::write(context);
     serial::write(" irq ");
-    serial::write_hex(rx_debug.rx_interrupt_notifications_total);
+    serial::write_hex(rx_counters.rx_interrupt_notifications_total);
     serial::write(" desc ");
-    serial::write_hex(rx_debug.rx_descriptor_chains_total);
+    serial::write_hex(rx_counters.rx_descriptor_chains_total);
     serial::write(" raw ");
-    serial::write_hex(rx_debug.rx_raw_ethernet_frames_total);
+    serial::write_hex(rx_counters.rx_raw_ethernet_frames_total);
     serial::write(" eth ");
-    serial::write_hex(rx_debug.rx_boundary_ethernet_frames_total);
+    serial::write_hex(rx_counters.rx_boundary_ethernet_frames_total);
     serial::write(" eth_drop ");
-    serial::write_hex(rx_debug.rx_boundary_ethernet_parse_failures_total);
+    serial::write_hex(rx_counters.rx_boundary_ethernet_parse_failures_total);
     serial::write(" ipv4 ");
-    serial::write_hex(rx_debug.rx_boundary_ipv4_packets_total);
+    serial::write_hex(rx_counters.rx_boundary_ipv4_packets_total);
     serial::write(" ipv4_drop ");
-    serial::write_hex(rx_debug.rx_boundary_ipv4_parse_failures_total);
+    serial::write_hex(rx_counters.rx_boundary_ipv4_parse_failures_total);
     serial::write(" tcp ");
-    serial::write_hex(rx_debug.rx_boundary_tcp_segments_total);
+    serial::write_hex(rx_counters.rx_boundary_tcp_segments_total);
     serial::write(" tcp_drop ");
-    serial::write_hex(rx_debug.rx_boundary_tcp_parse_failures_total);
+    serial::write_hex(rx_counters.rx_boundary_tcp_parse_failures_total);
     serial::write(" syn_seen ");
-    serial::write_hex(rx_debug.rx_boundary_tcp_syn_segments_total);
+    serial::write_hex(rx_counters.rx_boundary_tcp_syn_segments_total);
     serial::write(" syn_delivered ");
-    serial::write_hex(rx_debug.rx_boundary_tcp_syn_delivered_total);
+    serial::write_hex(rx_counters.rx_boundary_tcp_syn_delivered_total);
     serial::write(" drops ");
-    serial::write_hex(rx_debug.rx_boundary_drops_total);
+    serial::write_hex(rx_counters.rx_boundary_drops_total);
     serial::write(" frame_eth ");
     serial::write_hex(frame.ethernet_frames);
     serial::write(" frame_ipv4 ");
@@ -1059,6 +1058,9 @@ void log_tx_lifecycle_transition(
     bool final_tx,
     size_t connection_index
 ) {
+    if (!NET_PACKET_TRACE && transition.valid) {
+        return;
+    }
     serial::write("virtio-net TX lifecycle ");
     serial::write(owner);
     serial::write(" from ");
@@ -1194,19 +1196,21 @@ virtio_net::TransmitResult handle_net_dispatch_result(const net_dispatch::NetDis
             const bool completes_close_ack =
                 action.tcp_kind == tcp_fsm::TcpActionKind::SendCloseAck &&
                 action.connection_index < tcp_endpoint::MAX_TCP_CONNECTIONS;
-            serial::write("virtio-net dispatch transmit action ");
-            serial::write(tcp_action_name(action.tcp_kind));
-            serial::write(" frame_index ");
-            serial::write_hex(action.frame_index);
-            serial::write(" frame_count ");
-            serial::write_hex(result.frame_count);
-            serial::write(" frame_size ");
-            serial::write_hex(action.frame_size);
-            if (action.connection_index < tcp_endpoint::MAX_TCP_CONNECTIONS) {
-                serial::write(" conn ");
-                serial::write_hex(action.connection_index);
+            if constexpr (NET_PACKET_TRACE) {
+                serial::write("virtio-net dispatch transmit action ");
+                serial::write(tcp_action_name(action.tcp_kind));
+                serial::write(" frame_index ");
+                serial::write_hex(action.frame_index);
+                serial::write(" frame_count ");
+                serial::write_hex(result.frame_count);
+                serial::write(" frame_size ");
+                serial::write_hex(action.frame_size);
+                if (action.connection_index < tcp_endpoint::MAX_TCP_CONNECTIONS) {
+                    serial::write(" conn ");
+                    serial::write_hex(action.connection_index);
+                }
+                serial::write("\n");
             }
-            serial::write("\n");
             if (defer_dispatch_tx &&
                 queue_pending_tx(
                     result.frames[action.frame_index].bytes,
@@ -1216,12 +1220,14 @@ virtio_net::TransmitResult handle_net_dispatch_result(const net_dispatch::NetDis
                     action.connection_index,
                     static_cast<uint32_t>(action.payload_length)
                 )) {
+                if constexpr (NET_PACKET_TRACE) {
                 if (action.tcp_kind == tcp_fsm::TcpActionKind::SendCloseAck) {
                     serial::write("virtio-net TCP close ACK TX deferred conn ");
                     serial::write_hex(action.connection_index);
                     serial::write("\n");
                 }
                 serial::write("virtio-net dispatch transmit deferred from RX\n");
+                }
                 transmit_result = virtio_net::TransmitResult::Deferred;
                 continue;
             }
@@ -1233,6 +1239,7 @@ virtio_net::TransmitResult handle_net_dispatch_result(const net_dispatch::NetDis
                 action.connection_index,
                 static_cast<uint32_t>(action.payload_length)
             );
+            if constexpr (NET_PACKET_TRACE) {
             if (action.tcp_kind == tcp_fsm::TcpActionKind::SendCloseAck) {
                 serial::write("virtio-net TCP close ACK TX ");
                 if (transmit_result == virtio_net::TransmitResult::Submitted) {
@@ -1245,6 +1252,7 @@ virtio_net::TransmitResult handle_net_dispatch_result(const net_dispatch::NetDis
                 serial::write(" conn ");
                 serial::write_hex(action.connection_index);
                 serial::write("\n");
+            }
             }
         } else if (action.kind == net_dispatch::NetActionKind::TcpConnectionAllocated) {
             serial::write("virtio-net TCP listener SYN accepted allocated connection ");
@@ -1272,6 +1280,9 @@ virtio_net::TransmitResult handle_net_dispatch_result(const net_dispatch::NetDis
         } else if (action.kind == net_dispatch::NetActionKind::PublishTcpReadable) {
             handle_tcp_readable_action(action);
         } else if (action.kind == net_dispatch::NetActionKind::ObserveTransition) {
+            if constexpr (!NET_PACKET_TRACE) {
+                continue;
+            }
             serial::write("virtio-net TCP transition conn ");
             serial::write_hex(action.connection_index);
             serial::write(" from ");
@@ -1287,7 +1298,9 @@ virtio_net::TransmitResult handle_net_dispatch_result(const net_dispatch::NetDis
             }
             serial::write("\n");
         } else if (action.kind == net_dispatch::NetActionKind::Drop) {
-            serial::write("virtio-net dispatch drop action: packet ignored due to port/state mismatch or parser rejection\n");
+            if constexpr (NET_PACKET_TRACE) {
+                serial::write("virtio-net dispatch drop action: packet ignored due to port/state mismatch or parser rejection\n");
+            }
         }
     }
     return saw_transmit ? transmit_result : virtio_net::TransmitResult::Rejected;
@@ -1344,17 +1357,19 @@ bool queue_pending_tx(
     net.pending_tx_completes_close_ack = completes_close_ack;
     net.pending_tx_connection_index = connection_index;
     net.pending_tx_payload_length = tcp_payload_length;
-    serial::write("virtio-net TX deferred until queue is free");
-    if (closes_tcp_connection) {
-        serial::write(" final_tcp_conn ");
-        serial::write_hex(connection_index);
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX deferred until queue is free");
+        if (closes_tcp_connection) {
+            serial::write(" final_tcp_conn ");
+            serial::write_hex(connection_index);
+        }
+        serial::write("\n");
     }
-    serial::write("\n");
     return true;
 }
 
 void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
-    ++rx_debug.rx_raw_ethernet_frames_total;
+    ++rx_counters.rx_raw_ethernet_frames_total;
     if constexpr (NET_PACKET_TRACE) {
         log_rx_front_door(frame, len);
     }
@@ -1465,16 +1480,23 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
 void poll_tx_complete() {
     VirtQueue& tx = net.tx;
     const bool has_completions = tx.last_used_idx != tx.used->idx;
+    if constexpr (NET_PACKET_TRACE) {
     if (has_completions) {
         stack_observability::log_report("virtio-tx-complete-before");
     }
+    }
     while (tx.last_used_idx != tx.used->idx) {
         const VirtqUsedElem& used = tx.used->ring[tx.last_used_idx % tx.size];
-        serial::write("virtio-net TX complete desc ");
-        serial::write_hex(used.id);
-        serial::write(" len ");
-        serial::write_hex(used.len);
-        serial::write("\n");
+        if constexpr (NET_PACKET_TRACE) {
+            serial::write("virtio-net TX complete desc ");
+            serial::write_hex(used.id);
+            serial::write(" len ");
+            serial::write_hex(used.len);
+            serial::write("\n");
+        }
+        // TX completions are edge notifications from the device path. Until a
+        // real TX waiter exists, retaining them as durable events would create
+        // fixed-queue backlog with no semantic consumer.
         task_pump::publish(task_pump::Event{
             .kind = task_pump::EventKind::VirtioTxComplete,
             .arg0 = used.id,
@@ -1499,9 +1521,11 @@ void poll_tx_complete() {
                 handle_net_dispatch_result(result);
             }
             if (completes_close_ack) {
-                serial::write("virtio-net TCP close ACK TX completed conn ");
-                serial::write_hex(connection_index);
-                serial::write("\n");
+                if constexpr (NET_PACKET_TRACE) {
+                    serial::write("virtio-net TCP close ACK TX completed conn ");
+                    serial::write_hex(connection_index);
+                    serial::write("\n");
+                }
                 const net_dispatch::NetDispatchResult result =
                     net_dispatch::net_tcp_close_ack_completed(net_stack, connection_index);
                 handle_net_dispatch_result(result);
@@ -1509,8 +1533,12 @@ void poll_tx_complete() {
         }
         tx.last_used_idx = static_cast<uint16_t>(tx.last_used_idx + 1);
     }
+    if constexpr (NET_PACKET_TRACE) {
     if (has_completions) {
         stack_observability::log_report("virtio-tx-complete-after");
+    }
+    } else {
+        (void)has_completions;
     }
 }
 
@@ -1541,16 +1569,20 @@ virtio_net::TransmitResult send_ethernet_frame(
     size_t connection_index,
     uint32_t tcp_payload_length
 ) {
-    serial::write("virtio-net TX begin frame_size ");
-    serial::write_hex(frame_size);
-    serial::write(" in_flight ");
-    serial::write_hex(tx_in_flight() ? 1 : 0);
-    serial::write("\n");
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX begin frame_size ");
+        serial::write_hex(frame_size);
+        serial::write(" in_flight ");
+        serial::write_hex(tx_in_flight() ? 1 : 0);
+        serial::write("\n");
+    }
     if (!ensure_tx_buffers()) {
         serial::write("virtio-net TX ensure buffers failed\n");
         return virtio_net::TransmitResult::Rejected;
     }
-    serial::write("virtio-net TX buffers ready\n");
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX buffers ready\n");
+    }
 
     if (tx_in_flight()) {
         if (queue_pending_tx(
@@ -1627,15 +1659,19 @@ virtio_net::TransmitResult send_ethernet_frame(
     if (tx_size < MIN_ETHERNET_FRAME_SIZE) {
         tx_size = MIN_ETHERNET_FRAME_SIZE;
     }
-    serial::write("virtio-net TX padded size ");
-    serial::write_hex(tx_size);
-    serial::write("\n");
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX padded size ");
+        serial::write_hex(tx_size);
+        serial::write("\n");
+    }
 
     for (uint32_t i = 0; i < tx_size; ++i) {
         net.tx_payload[i] = 0;
     }
     memcpy_local(net.tx_payload, frame, frame_size);
-    serial::write("virtio-net TX payload copied\n");
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX payload copied\n");
+    }
 
     net.tx.desc[TX_HEADER_DESC].addr = net.tx_header_phys;
     net.tx.desc[TX_HEADER_DESC].len = sizeof(VirtioNetHdr);
@@ -1645,7 +1681,9 @@ virtio_net::TransmitResult send_ethernet_frame(
     net.tx.desc[TX_PAYLOAD_DESC].len = tx_size;
     net.tx.desc[TX_PAYLOAD_DESC].flags = 0;
     net.tx.desc[TX_PAYLOAD_DESC].next = 0;
-    serial::write("virtio-net TX descriptors prepared\n");
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX descriptors prepared\n");
+    }
 
     net.tx.avail->ring[net.tx.avail->idx % net.tx.size] = TX_HEADER_DESC;
     net.tx.avail->idx = static_cast<uint16_t>(net.tx.avail->idx + 1);
@@ -1674,16 +1712,20 @@ virtio_net::TransmitResult send_ethernet_frame(
             net_dispatch::net_tcp_close_ack_submitted(net_stack, connection_index);
         handle_net_dispatch_result(result);
     }
-    serial::write("virtio-net TX notify queue ");
-    serial::write_hex(QUEUE_TX);
-    serial::write(" avail_idx ");
-    serial::write_hex(net.tx.avail->idx);
-    serial::write("\n");
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX notify queue ");
+        serial::write_hex(QUEUE_TX);
+        serial::write(" avail_idx ");
+        serial::write_hex(net.tx.avail->idx);
+        serial::write("\n");
+    }
     io_write16(VIRTIO_QUEUE_NOTIFY, QUEUE_TX);
     metrics::increment(metrics::Counter::VirtioTxFramesTotal);
-    serial::write("virtio-net TX submitted frame size ");
-    serial::write_hex(tx_size);
-    serial::write("\n");
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX submitted frame size ");
+        serial::write_hex(tx_size);
+        serial::write("\n");
+    }
     return virtio_net::TransmitResult::Submitted;
 }
 
@@ -1705,12 +1747,14 @@ void flush_pending_tx() {
         return;
     }
 
-    serial::write("virtio-net TX retry");
-    if (closes_tcp_connection) {
-        serial::write(" final_tcp_conn ");
-        serial::write_hex(connection_index);
+    if constexpr (NET_PACKET_TRACE) {
+        serial::write("virtio-net TX retry");
+        if (closes_tcp_connection) {
+            serial::write(" final_tcp_conn ");
+            serial::write_hex(connection_index);
+        }
+        serial::write("\n");
     }
-    serial::write("\n");
     if (send_ethernet_frame(
             net.pending_tx_frame,
             frame_size,
@@ -1855,18 +1899,18 @@ void poll_rx() {
     if (!net.ready) return;
 
     VirtQueue& rx = net.rx;
-    ++rx_debug.rx_poll_calls_total;
+    ++rx_counters.rx_poll_calls_total;
     const uint16_t used_before = rx.used->idx;
     const uint16_t last_used_before = rx.last_used_idx;
     const uint8_t isr_status = io_read8(VIRTIO_ISR_STATUS);
     const bool has_rx_activity = isr_status != 0 || rx.last_used_idx != rx.used->idx;
     if (has_rx_activity) {
-        ++rx_debug.rx_descriptor_batches_total;
+        ++rx_counters.rx_descriptor_batches_total;
         if constexpr (NET_PACKET_TRACE) {
             serial::write("virtio-net ISR entered poll ");
-            serial::write_hex(rx_debug.rx_poll_calls_total);
+            serial::write_hex(rx_counters.rx_poll_calls_total);
             serial::write(" batch ");
-            serial::write_hex(rx_debug.rx_descriptor_batches_total);
+            serial::write_hex(rx_counters.rx_descriptor_batches_total);
             serial::write(" isr_status ");
             serial::write_hex(isr_status);
             serial::write(" rx_used_before ");
@@ -1879,10 +1923,10 @@ void poll_rx() {
     }
     uint64_t consumed_this_poll = 0;
     if (isr_status != 0) {
-        ++rx_debug.rx_interrupt_notifications_total;
+        ++rx_counters.rx_interrupt_notifications_total;
         if constexpr (NET_PACKET_TRACE) {
             serial::write("virtio-net RX notification received count ");
-            serial::write_hex(rx_debug.rx_interrupt_notifications_total);
+            serial::write_hex(rx_counters.rx_interrupt_notifications_total);
             serial::write(" isr_status ");
             serial::write_hex(isr_status);
             serial::write("\n");
@@ -1903,14 +1947,14 @@ void poll_rx() {
     }
     while (rx.last_used_idx != rx.used->idx) {
         const VirtqUsedElem& used = rx.used->ring[rx.last_used_idx % rx.size];
-        ++rx_debug.rx_descriptor_chains_total;
-        ++rx_debug.rx_completions_total;
-        rx_debug.rx_bytes_total += used.len;
+        ++rx_counters.rx_descriptor_chains_total;
+        ++rx_counters.rx_completions_total;
+        rx_counters.rx_bytes_total += used.len;
         if constexpr (NET_PACKET_TRACE) {
             serial::write("virtio-net RX used completion desc ");
             serial::write_hex(used.id);
             serial::write(" chain_count ");
-            serial::write_hex(rx_debug.rx_descriptor_chains_total);
+            serial::write_hex(rx_counters.rx_descriptor_chains_total);
             serial::write(" len ");
             serial::write_hex(used.len);
             serial::write(" used_idx ");
@@ -1923,7 +1967,7 @@ void poll_rx() {
         }
         if (used.id < RX_BUFFER_COUNT && used.len >= sizeof(VirtioNetHdr)) {
             const uint8_t* buffer = net.rx_buffers[used.id].virt;
-            if constexpr (VERBOSE_RX_DIAGNOSTICS) {
+            if constexpr (NET_PACKET_TRACE) {
                 const auto* header = reinterpret_cast<const VirtioNetHdr*>(buffer);
                 serial::write("virtio-net RX header offset ");
                 serial::write_hex(sizeof(VirtioNetHdr));
@@ -1945,6 +1989,9 @@ void poll_rx() {
                 serial::write("\n");
             }
             metrics::increment(metrics::Counter::VirtioRxFramesTotal);
+            // RX completions are edge notifications; the network stack drains
+            // descriptors synchronously in this poll. With no RX task waiting,
+            // they must not enter the durable pump queue.
             task_pump::publish(task_pump::Event{
                 .kind = task_pump::EventKind::VirtioRx,
                 .arg0 = used.id,
@@ -1987,16 +2034,16 @@ void poll_rx() {
             serial::write_hex(rx.avail->idx);
             serial::write("\n");
         }
-        if (rx_debug.rx_completions_total % RX_SUMMARY_LOG_INTERVAL == 0 ||
-            rx_debug.rx_ethernet_parse_error_total != 0) {
-            log_rx_debug_summary();
+        if (rx_counters.rx_completions_total % RX_SUMMARY_LOG_INTERVAL == 0 ||
+            rx_counters.rx_ethernet_parse_error_total != 0) {
+            log_rx_counters_summary();
         }
     }
 
     if constexpr (NET_PACKET_TRACE) {
     if (has_rx_activity) {
         serial::write("virtio-net RX poll complete batch ");
-        serial::write_hex(rx_debug.rx_descriptor_batches_total);
+        serial::write_hex(rx_counters.rx_descriptor_batches_total);
         serial::write(" isr_status ");
         serial::write_hex(isr_status);
         serial::write(" rx_used_before ");
@@ -2010,7 +2057,7 @@ void poll_rx() {
         serial::write(" consumed ");
         serial::write_hex(consumed_this_poll);
         serial::write(" consumed_total ");
-        serial::write_hex(rx_debug.rx_descriptor_chains_total);
+        serial::write_hex(rx_counters.rx_descriptor_chains_total);
         serial::write("\n");
         stack_observability::log_report("virtio-rx-after");
     }
@@ -2098,18 +2145,18 @@ virtio_net::TransmitResult send_tcp_http_response(
     return transmitted;
 }
 
-CleanupSnapshot cleanup_snapshot() {
-    return CleanupSnapshot{
+NetworkCleanupSnapshot network_cleanup_snapshot() {
+    return NetworkCleanupSnapshot{
         .active_tcp_slots = tcp_endpoint::tcp_endpoint_active_connection_count(net_stack.tcp_endpoint),
         .pending_tx_queued = pending_tx_queued(),
         .tx_in_flight = tx_in_flight(),
         .pending_tx_size = net.pending_tx_size,
-        .rx_completions_total = rx_debug.rx_completions_total,
+        .rx_completions_total = rx_counters.rx_completions_total,
     };
 }
 
 void log_cleanup_summary(const char* label) {
-    const CleanupSnapshot current = cleanup_snapshot();
+    const NetworkCleanupSnapshot current = network_cleanup_snapshot();
     serial::write("virtio-net cleanup summary ");
     serial::write(label != nullptr ? label : "(null)");
     serial::write(" active_tcp_slots ");
