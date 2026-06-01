@@ -16,6 +16,8 @@ struct Device {
 };
 
 bool find_virtio_net(Device* out);
+bool find_first_network_controller(Device* out);
+void log_all_devices();
 uint16_t read_config16(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset);
 uint32_t read_config32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset);
 void write_config16(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset, uint16_t value);

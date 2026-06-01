@@ -42,7 +42,7 @@ KERNEL_CXXFLAGS += -DMOONSHOT_SML_TEST
 KERNEL_EXTRA_DEPS += third_party/sml/include/boost/sml.hpp
 endif
 
-.PHONY: all iso run run-net-rx run-net-http smoke-net-http smoke-net-http-repeat smoke-net-http-repeat-100 smoke-net-http-repeat-close smoke-net-http-repeat-short-timeout stop-net-http stop-qemu diagnose-net-http probe-net run-metrics run-uefi test clean check-limine
+.PHONY: all iso run run-net-rx run-net-http run-virtualbox-net smoke-virtualbox-net stop-virtualbox-net smoke-net-http smoke-net-http-repeat smoke-net-http-repeat-100 smoke-net-http-repeat-close smoke-net-http-repeat-short-timeout stop-net-http stop-qemu diagnose-net-http probe-net run-metrics run-uefi test clean check-limine
 
 all: $(ISO)
 
@@ -131,6 +131,15 @@ run-net-rx:
 run-net-http: $(ISO)
 	@echo "Starting detached Moonshot HTTP QEMU harness; logs and exact QEMU command go under build/net-http."
 	NET_HTTP_DETACH=1 scripts/net-http.sh start
+
+run-virtualbox-net: $(ISO)
+	scripts/virtualbox-net.sh start
+
+smoke-virtualbox-net:
+	scripts/virtualbox-net.sh smoke
+
+stop-virtualbox-net:
+	scripts/virtualbox-net.sh stop
 
 smoke-net-http:
 	@echo "Running Moonshot HTTP smoke probe against HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."

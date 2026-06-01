@@ -1,7 +1,7 @@
 #include "progress.hpp"
 
-#include "virtio_net.hpp"
+#include "net_device.hpp"
 
 void kernel_progress_once() {
-    virtio_net::net_progress_once();
+    net_device::net_progress_once();
 }

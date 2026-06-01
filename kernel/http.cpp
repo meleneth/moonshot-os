@@ -7,11 +7,11 @@
 #include "http_response_buffer.hpp"
 #include "metrics.hpp"
 #include "mm/paging.hpp"
+#include "net_device.hpp"
 #include "progress.hpp"
 #include "serial.hpp"
 #include "stack_observability.hpp"
 #include "task_pump.hpp"
-#include "virtio_net.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -92,7 +92,7 @@ void check_http_completion_invariants(const char* context) {
 void log_http_completion_summary(const char* context) {
     check_http_completion_invariants(context);
     task_pump::log_summary();
-    virtio_net::log_cleanup_summary(context);
+    net_device::log_cleanup_summary(context);
     stack_observability::log_report("eventport-finish-after");
 }
 
@@ -766,14 +766,14 @@ uint64_t handle_response(uint64_t selector, uint64_t arg0, uint64_t arg1) {
             if (network_response.overflow) {
                 serial::write("HTTP network response too large; not sending TCP response\n");
             } else {
-                const virtio_net::TransmitResult sent = virtio_net::send_tcp_http_response(
+                const net_device::TransmitResult sent = net_device::send_tcp_http_response(
                     request_tcp_connection_index,
                     network_response.data,
                     network_response.size
                 );
-                if (sent == virtio_net::TransmitResult::Submitted) {
+                if (sent == net_device::TransmitResult::Submitted) {
                     serial::write("HTTP network response TCP send submitted\n");
-                } else if (sent == virtio_net::TransmitResult::Deferred) {
+                } else if (sent == net_device::TransmitResult::Deferred) {
                     http_lifecycle::begin_deferred_response_completion(
                         deferred_response_completion,
                         finished_event_id,

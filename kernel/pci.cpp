@@ -9,6 +9,7 @@ constexpr uint16_t PCI_CONFIG_ADDRESS = 0xcf8;
 constexpr uint16_t PCI_CONFIG_DATA = 0xcfc;
 constexpr uint16_t VENDOR_VIRTIO = 0x1af4;
 constexpr uint16_t DEVICE_VIRTIO_NET_LEGACY = 0x1000;
+constexpr uint8_t PCI_CLASS_NETWORK = 0x02;
 
 uint32_t config_address(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset) {
     return 0x80000000U |
@@ -33,7 +34,50 @@ void log_device(const pci::Device& device) {
     serial::write_hex(device.class_code);
     serial::write(" subclass ");
     serial::write_hex(device.subclass);
+    serial::write(" prog_if ");
+    serial::write_hex(device.prog_if);
+    const uint8_t header_type = static_cast<uint8_t>(pci::read_config16(device.bus, device.slot, device.function, 0x0e) & 0xff);
+    serial::write(" header ");
+    serial::write_hex(header_type);
     serial::write("\n");
+}
+
+template <typename Visitor>
+bool scan_devices(Visitor visitor) {
+    for (uint16_t bus = 0; bus < 256; ++bus) {
+        for (uint8_t slot = 0; slot < 32; ++slot) {
+            for (uint8_t function = 0; function < 8; ++function) {
+                const uint8_t bus8 = static_cast<uint8_t>(bus);
+                const uint16_t vendor = pci::read_config16(bus8, slot, function, 0x00);
+                if (vendor == 0xffff) {
+                    if (function == 0) break;
+                    continue;
+                }
+
+                const uint16_t device_id = pci::read_config16(bus8, slot, function, 0x02);
+                const uint32_t class_reg = pci::read_config32(bus8, slot, function, 0x08);
+                pci::Device device{
+                    .bus = bus8,
+                    .slot = slot,
+                    .function = function,
+                    .vendor_id = vendor,
+                    .device_id = device_id,
+                    .class_code = static_cast<uint8_t>(class_reg >> 24),
+                    .subclass = static_cast<uint8_t>(class_reg >> 16),
+                    .prog_if = static_cast<uint8_t>(class_reg >> 8),
+                };
+
+                if (visitor(device)) {
+                    return true;
+                }
+
+                const uint8_t header_type = static_cast<uint8_t>(pci::read_config16(bus8, slot, function, 0x0e) & 0xff);
+                if (function == 0 && (header_type & 0x80) == 0) break;
+            }
+        }
+    }
+
+    return false;
 }
 
 } // namespace
@@ -63,44 +107,41 @@ void write_config16(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset,
 bool find_virtio_net(Device* out) {
     serial::write("PCI scan start\n");
 
-    for (uint16_t bus = 0; bus < 256; ++bus) {
-        for (uint8_t slot = 0; slot < 32; ++slot) {
-            for (uint8_t function = 0; function < 8; ++function) {
-                const uint8_t bus8 = static_cast<uint8_t>(bus);
-                const uint16_t vendor = read_config16(bus8, slot, function, 0x00);
-                if (vendor == 0xffff) {
-                    if (function == 0) break;
-                    continue;
-                }
+    const bool found = scan_devices([out](const Device& device) {
+        log_device(device);
 
-                const uint16_t device_id = read_config16(bus8, slot, function, 0x02);
-                const uint32_t class_reg = read_config32(bus8, slot, function, 0x08);
-                Device device{
-                    .bus = bus8,
-                    .slot = slot,
-                    .function = function,
-                    .vendor_id = vendor,
-                    .device_id = device_id,
-                    .class_code = static_cast<uint8_t>(class_reg >> 24),
-                    .subclass = static_cast<uint8_t>(class_reg >> 16),
-                    .prog_if = static_cast<uint8_t>(class_reg >> 8),
-                };
-                log_device(device);
-
-                if (vendor == VENDOR_VIRTIO && device_id == DEVICE_VIRTIO_NET_LEGACY) {
-                    serial::write("virtio-net PCI device found\n");
-                    if (out != nullptr) *out = device;
-                    return true;
-                }
-
-                const uint8_t header_type = static_cast<uint8_t>(read_config16(bus8, slot, function, 0x0e) & 0xff);
-                if (function == 0 && (header_type & 0x80) == 0) break;
-            }
+        if (device.vendor_id == VENDOR_VIRTIO && device.device_id == DEVICE_VIRTIO_NET_LEGACY) {
+            serial::write("virtio-net PCI device found\n");
+            if (out != nullptr) *out = device;
+            return true;
         }
+        return false;
+    });
+    if (found) {
+        return true;
     }
 
     serial::write("virtio-net PCI device not found\n");
     return false;
+}
+
+bool find_first_network_controller(Device* out) {
+    return scan_devices([out](const Device& device) {
+        if (device.class_code != PCI_CLASS_NETWORK) {
+            return false;
+        }
+        if (out != nullptr) *out = device;
+        return true;
+    });
+}
+
+void log_all_devices() {
+    serial::write("PCI enumeration begin\n");
+    scan_devices([](const Device& device) {
+        log_device(device);
+        return false;
+    });
+    serial::write("PCI enumeration end\n");
 }
 
 } // namespace pci

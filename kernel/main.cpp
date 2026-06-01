@@ -5,10 +5,10 @@
 #include "mm/paging.hpp"
 #include "mm/physical_allocator.hpp"
 #include "moonshot_abi.hpp"
+#include "net_device.hpp"
 #include "panic.hpp"
 #include "serial.hpp"
 #include "stack_observability.hpp"
-#include "virtio_net.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -154,7 +154,7 @@ extern "C" void kmain() {
     );
     arch::x86_64::init_cpu_tables();
     delay_service::init();
-    virtio_net::init();
+    net_device::init();
     arch::x86_64::enable_irq(0);
     arch::x86_64::enable_irq(4);
     serial::enable_receive_interrupts();

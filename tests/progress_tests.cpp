@@ -8,13 +8,13 @@ uint32_t net_progress_calls = 0;
 
 } // namespace
 
-namespace virtio_net {
+namespace net_device {
 
 void net_progress_once() {
     ++net_progress_calls;
 }
 
-} // namespace virtio_net
+} // namespace net_device
 
 TEST_CASE("kernel progress delegates to net progress") {
     net_progress_calls = 0;
