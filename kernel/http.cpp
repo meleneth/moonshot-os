@@ -45,7 +45,7 @@ bool invocation_accepted = false;
 uint64_t next_event_id = 1;
 uint64_t active_event_id = 0;
 uint64_t completed_event_id = 0;
-bool event_finish_pending = false;
+volatile bool event_finish_pending = false;
 http_lifecycle::ResponseLifecycle response_lifecycle{};
 http_lifecycle::DeferredResponseCompletion deferred_response_completion{};
 bool request_has_tcp_connection = false;
@@ -243,6 +243,9 @@ bool finish_network_response() {
     if (!request_has_tcp_connection || network_response.overflow) {
         return !network_response.overflow;
     }
+    if (!http_response_buffer::append_connection_close(network_response)) {
+        return false;
+    }
     return http_response_buffer::finish(network_response);
 }
 
@@ -419,6 +422,17 @@ void wait_for_queued_request() {
     }
 }
 
+void wait_for_pending_event_finish() {
+    serial::write("HTTP response deferred; waiting for event finish completion\n");
+    while (event_finish_pending) {
+        kernel_progress_once();
+        if (event_finish_pending) {
+            asm volatile("sti; pause" ::: "memory");
+        }
+    }
+    serial::write("HTTP deferred event finish observed; resuming wait\n");
+}
+
 uint64_t handle_event_wait(uint64_t arg0) {
     if (invocation_accepted) {
         log_event_lifecycle_violation("event wait while previous event is active");
@@ -426,8 +440,7 @@ uint64_t handle_event_wait(uint64_t arg0) {
     }
 
     if (event_finish_pending) {
-        log_event_lifecycle_violation("event wait before previous event finish");
-        return moonshot::ERR_NO_MORE;
+        wait_for_pending_event_finish();
     }
 
     wait_for_queued_request();

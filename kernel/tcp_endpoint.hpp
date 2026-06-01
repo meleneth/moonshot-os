@@ -22,6 +22,8 @@ enum class ReceiveResultKind {
 };
 
 struct TcpOutboundIntent {
+    tcp_fsm::TcpActionKind kind;
+    size_t connection_index;
     ipv4_route::Ipv4Address local_ip;
     ipv4_route::Ipv4Address remote_ip;
     uint16_t local_port;
@@ -73,6 +75,11 @@ struct TcpConnectionSlot {
     tcp_lifecycle::SlotLifecycle lifecycle;
     uint64_t age_ticks = 0;
     uint64_t last_activity_tick = 0;
+    bool final_tx_completed = false;
+    bool peer_final_ack_seen = false;
+    bool peer_fin_received = false;
+    bool peer_fin_ack_queued = false;
+    bool peer_fin_ack_completed = false;
     tcp_fsm::TcpActionKind last_event = tcp_fsm::TcpActionKind::Drop;
     ipv4_route::Ipv4Address local_ip;
     ipv4_route::Ipv4Address remote_ip;

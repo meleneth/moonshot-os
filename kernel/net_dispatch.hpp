@@ -56,11 +56,25 @@ struct NetFrame {
     uint32_t size;
 };
 
+struct RxBoundaryCounters {
+    uint64_t ethernet_frames;
+    uint64_t ethernet_parse_failures;
+    uint64_t ipv4_packets;
+    uint64_t ipv4_parse_failures;
+    uint64_t tcp_segments;
+    uint64_t tcp_parse_failures;
+    uint64_t tcp_syn_segments;
+    uint64_t tcp_non_syn_segments;
+    uint64_t tcp_syn_delivered;
+    uint64_t drops;
+};
+
 struct NetDispatchResult {
     NetAction actions[MAX_NET_ACTIONS];
     size_t action_count;
     NetFrame frames[MAX_NET_FRAMES];
     size_t frame_count;
+    RxBoundaryCounters rx;
 };
 
 NetStack make_stack(
@@ -101,6 +115,8 @@ NetDispatchResult net_tcp_final_tx_submitted(
     uint32_t payload_length
 );
 NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_index);
+NetDispatchResult net_tcp_close_ack_submitted(NetStack& stack, size_t connection_index);
+NetDispatchResult net_tcp_close_ack_completed(NetStack& stack, size_t connection_index);
 NetDispatchResult net_tcp_abort_connection(
     NetStack& stack,
     size_t connection_index,

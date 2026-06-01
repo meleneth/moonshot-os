@@ -6,6 +6,8 @@ namespace {
 
 constexpr char CONTENT_LENGTH_NAME[] = "content-length";
 constexpr uint64_t CONTENT_LENGTH_NAME_SIZE = sizeof(CONTENT_LENGTH_NAME) - 1;
+constexpr char CONNECTION_NAME[] = "connection";
+constexpr uint64_t CONNECTION_NAME_SIZE = sizeof(CONNECTION_NAME) - 1;
 constexpr char HEADER_SEPARATOR[] = "\n";
 
 char ascii_lower(char c) {
@@ -80,6 +82,15 @@ bool append_generated_content_length(ResponseBuffer& buffer) {
     return ok;
 }
 
+bool insert_header_line(ResponseBuffer& buffer, const uint8_t* line, uint64_t line_size) {
+    const uint64_t offset = buffer.separator_written ? buffer.header_end : buffer.size;
+    const bool ok = insert_bytes(buffer, offset, line, line_size);
+    if (ok && buffer.separator_written) {
+        buffer.header_end += line_size;
+    }
+    return ok;
+}
+
 bool write_separator(ResponseBuffer& buffer) {
     if (buffer.separator_written) {
         return true;
@@ -102,6 +113,7 @@ void reset(ResponseBuffer& buffer, uint8_t* data, uint64_t capacity) {
     buffer.body_size = 0;
     buffer.overflow = false;
     buffer.has_content_length = false;
+    buffer.has_connection = false;
     buffer.separator_written = false;
     buffer.content_length_state = ContentLengthState::None;
 }
@@ -143,11 +155,29 @@ bool append_header(ResponseBuffer& buffer, moonshot::ByteSpan name, moonshot::By
     if (header_name_is_content_length(name)) {
         buffer.has_content_length = true;
         buffer.content_length_state = ContentLengthState::Preserved;
+    } else if (header_name_is_connection(name)) {
+        buffer.has_connection = true;
     }
     return append_bytes(buffer, name.data, name.size)
         && append_cstr(buffer, ": ")
         && append_bytes(buffer, value.data, value.size)
         && append_cstr(buffer, "\n");
+}
+
+bool append_connection_close(ResponseBuffer& buffer) {
+    if (buffer.has_connection) {
+        return true;
+    }
+    constexpr char line[] = "connection: close\n";
+    const bool ok = insert_header_line(
+        buffer,
+        reinterpret_cast<const uint8_t*>(line),
+        sizeof(line) - 1
+    );
+    if (ok) {
+        buffer.has_connection = true;
+    }
+    return ok;
 }
 
 bool append_body(ResponseBuffer& buffer, const uint8_t* bytes, uint64_t size) {
@@ -179,6 +209,19 @@ bool header_name_is_content_length(moonshot::ByteSpan name) {
     for (uint64_t i = 0; i < CONTENT_LENGTH_NAME_SIZE; ++i) {
         const char got = ascii_lower(static_cast<char>(name.data[i]));
         if (got != CONTENT_LENGTH_NAME[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool header_name_is_connection(moonshot::ByteSpan name) {
+    if (name.size != CONNECTION_NAME_SIZE || name.data == nullptr) {
+        return false;
+    }
+    for (uint64_t i = 0; i < CONNECTION_NAME_SIZE; ++i) {
+        const char got = ascii_lower(static_cast<char>(name.data[i]));
+        if (got != CONNECTION_NAME[i]) {
             return false;
         }
     }

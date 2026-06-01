@@ -17,6 +17,7 @@ bool emit_action(NetDispatchResult& result, NetAction action) {
 }
 
 void emit_drop(NetDispatchResult& result) {
+    ++result.rx.drops;
     emit_action(
         result,
         NetAction{
@@ -239,25 +240,6 @@ void emit_arp_request_frame(
     );
 }
 
-void emit_ipv4_frame(
-    NetDispatchResult& result,
-    const NetStack& stack,
-    ethernet::EthernetMac destination_mac,
-    const uint8_t* packet,
-    uint64_t packet_size
-) {
-    append_ipv4_frame(
-        result,
-        stack,
-        destination_mac,
-        packet,
-        packet_size,
-        tcp_fsm::TcpActionKind::Drop,
-        static_cast<size_t>(-1),
-        0
-    );
-}
-
 void emit_tcp_outbound(
     NetDispatchResult& result,
     NetStack& stack,
@@ -274,7 +256,16 @@ void emit_tcp_outbound(
     const arp::ArpResolutionResult resolved =
         arp::arp_cache_resolve_ipv4(stack.arp_cache, stack.local_mac, stack.local_ip, intent.remote_ip);
     if (resolved.kind == arp::ArpResolutionKind::Resolved) {
-        emit_ipv4_frame(result, stack, resolved.destination_mac, ipv4_packet, packet.size);
+        append_ipv4_frame(
+            result,
+            stack,
+            resolved.destination_mac,
+            ipv4_packet,
+            packet.size,
+            intent.kind,
+            intent.connection_index,
+            0
+        );
         return;
     }
     if (resolved.kind == arp::ArpResolutionKind::ArpRequest) {
@@ -341,8 +332,18 @@ void dispatch_tcp(
     const tcp_segment::ParseResult parsed =
         tcp_segment::parse_segment(packet.payload, packet.payload_length, &tcp);
     if (parsed != tcp_segment::ParseResult::Ok) {
+        ++result.rx.tcp_parse_failures;
         emit_drop(result);
         return;
+    }
+
+    ++result.rx.tcp_segments;
+    const bool syn_segment = tcp.view.flags.syn && !tcp.view.flags.ack;
+    if (syn_segment) {
+        ++result.rx.tcp_syn_segments;
+        ++result.rx.tcp_syn_delivered;
+    } else {
+        ++result.rx.tcp_non_syn_segments;
     }
 
     const tcp_endpoint::TcpEndpointResult endpoint_result =
@@ -367,6 +368,12 @@ void dispatch_tcp(
             endpoint_result.connection_index
         );
     }
+    for (size_t i = 0; i < endpoint_result.outbound_count; ++i) {
+        emit_tcp_outbound(result, stack, endpoint_result.outbound[i]);
+    }
+    for (size_t i = 0; i < endpoint_result.event_count; ++i) {
+        translate_tcp_event(result, endpoint_result.events[i], tcp.view);
+    }
     if (endpoint_result.released_connection) {
         emit_tcp_lifecycle_action(
             result,
@@ -377,12 +384,6 @@ void dispatch_tcp(
             endpoint_result.connection_index,
             endpoint_result.release_reason
         );
-    }
-    for (size_t i = 0; i < endpoint_result.outbound_count; ++i) {
-        emit_tcp_outbound(result, stack, endpoint_result.outbound[i]);
-    }
-    for (size_t i = 0; i < endpoint_result.event_count; ++i) {
-        translate_tcp_event(result, endpoint_result.events[i], tcp.view);
     }
 }
 
@@ -417,7 +418,10 @@ void dispatch_ipv4(NetDispatchResult& result, NetStack& stack, const ethernet::E
     };
     const ipv4_route::RouteResult route = ipv4_route::route_packet(config, frame.payload, frame.payload_length);
     if (route.parse_result == ipv4_route::ParseResult::Ok) {
+        ++result.rx.ipv4_packets;
         arp::arp_cache_learn_ipv4(stack.arp_cache, route.packet.src, frame.src);
+    } else {
+        ++result.rx.ipv4_parse_failures;
     }
     if (route.action == ipv4_route::RouteActionKind::DeliverTcp) {
         dispatch_tcp(result, stack, route.packet);
@@ -464,10 +468,12 @@ void net_receive_ethernet_frame_into(
     NetDispatchResult& result
 ) {
     result = NetDispatchResult{};
+    result.rx.ethernet_frames = 1;
     ethernet::EthernetFrameView parsed{};
     const ethernet::ParseResult ethernet_parsed =
         ethernet::parse_ethernet_frame(frame, frame_size, &parsed);
     if (ethernet_parsed != ethernet::ParseResult::Ok) {
+        ++result.rx.ethernet_parse_failures;
         emit_drop(result);
         return;
     }
@@ -560,6 +566,8 @@ NetDispatchResult send_tcp_payload(
     }
 
     const tcp_endpoint::TcpOutboundIntent intent{
+        .kind = close_after_send ? tcp_fsm::TcpActionKind::CloseConnection : tcp_fsm::TcpActionKind::Drop,
+        .connection_index = connection_index,
         .local_ip = slot.local_ip,
         .remote_ip = slot.remote_ip,
         .local_port = slot.connection.local_port,
@@ -700,26 +708,93 @@ NetDispatchResult net_tcp_final_tx_completed(NetStack& stack, size_t connection_
         return result;
     }
 
-    const tcp_fsm::TcpConnectionState from = slot.connection.state;
-    const tcp_lifecycle::Transition completed = tcp_endpoint::tcp_endpoint_apply_lifecycle_event(
-        stack.tcp_endpoint,
-        connection_index,
-        tcp_lifecycle::events::FinalTxCompleted{}
-    );
-    if (!completed.valid) {
-        emit_drop(result);
-        return result;
-    }
+    slot.final_tx_completed = true;
     emit_tcp_lifecycle_action(
         result,
         NetActionKind::ObserveTransition,
         tcp_fsm::TcpActionKind::ObserveTransition,
-        from,
-        tcp_fsm::TcpConnectionState::Closed,
+        slot.connection.state,
+        slot.connection.state,
         connection_index
     );
+    const bool active_close_acknowledged =
+        slot.lifecycle.state == tcp_lifecycle::SlotState::TimeWait &&
+        slot.peer_fin_ack_completed;
+    const bool passive_close_acknowledged =
+        slot.lifecycle.state == tcp_lifecycle::SlotState::LastAck &&
+        slot.peer_final_ack_seen;
+    if ((active_close_acknowledged || passive_close_acknowledged) &&
+        tcp_endpoint::tcp_endpoint_release_connection(
+            stack.tcp_endpoint,
+            connection_index,
+            tcp_endpoint::TcpReleaseReason::FinalTxComplete
+        )) {
+        emit_tcp_lifecycle_action(
+            result,
+            NetActionKind::TcpConnectionReleased,
+            tcp_fsm::TcpActionKind::CloseConnection,
+            tcp_fsm::TcpConnectionState::Closed,
+            tcp_fsm::TcpConnectionState::Closed,
+            connection_index,
+            tcp_endpoint::TcpReleaseReason::FinalTxComplete
+        );
+    }
+    return result;
+}
 
-    if (tcp_endpoint::tcp_endpoint_release_connection(
+NetDispatchResult net_tcp_close_ack_submitted(NetStack& stack, size_t connection_index) {
+    NetDispatchResult result{};
+    if (connection_index >= tcp_endpoint::MAX_TCP_CONNECTIONS) {
+        emit_drop(result);
+        return result;
+    }
+
+    tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[connection_index];
+    if (!slot.in_use ||
+        slot.lifecycle.state != tcp_lifecycle::SlotState::TimeWait ||
+        !slot.peer_fin_received) {
+        emit_drop(result);
+        return result;
+    }
+
+    slot.peer_fin_ack_queued = true;
+    emit_tcp_lifecycle_action(
+        result,
+        NetActionKind::ObserveTransition,
+        tcp_fsm::TcpActionKind::ObserveTransition,
+        slot.connection.state,
+        slot.connection.state,
+        connection_index
+    );
+    return result;
+}
+
+NetDispatchResult net_tcp_close_ack_completed(NetStack& stack, size_t connection_index) {
+    NetDispatchResult result{};
+    if (connection_index >= tcp_endpoint::MAX_TCP_CONNECTIONS) {
+        emit_drop(result);
+        return result;
+    }
+
+    tcp_endpoint::TcpConnectionSlot& slot = stack.tcp_endpoint.slots[connection_index];
+    if (!slot.in_use ||
+        slot.lifecycle.state != tcp_lifecycle::SlotState::TimeWait ||
+        !slot.peer_fin_ack_queued) {
+        emit_drop(result);
+        return result;
+    }
+
+    slot.peer_fin_ack_completed = true;
+    emit_tcp_lifecycle_action(
+        result,
+        NetActionKind::ObserveTransition,
+        tcp_fsm::TcpActionKind::ObserveTransition,
+        slot.connection.state,
+        slot.connection.state,
+        connection_index
+    );
+    if (slot.final_tx_completed &&
+        tcp_endpoint::tcp_endpoint_release_connection(
             stack.tcp_endpoint,
             connection_index,
             tcp_endpoint::TcpReleaseReason::FinalTxComplete

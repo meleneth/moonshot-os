@@ -136,6 +136,50 @@ TcpStepResult step_close_wait(TcpConnection& conn, const TcpSegmentView& seg) {
     return result;
 }
 
+TcpStepResult step_time_wait(TcpConnection& conn, const TcpSegmentView& seg) {
+    TcpStepResult result{};
+    if (seg.flags.rst) {
+        emit(result, TcpActionKind::Reset);
+        return result;
+    }
+    if (!valid_payload_shape(seg) || !payload_length_fits_seq(seg) || has_payload(seg) || seg.flags.syn) {
+        emit(result, TcpActionKind::Drop);
+        return result;
+    }
+    if (seg.flags.fin) {
+        const TcpSeq fin_seq = seg.seq;
+        if (!seq_eq(fin_seq, conn.remote_seq_next)) {
+            emit(result, TcpActionKind::Drop);
+            return result;
+        }
+        conn.remote_seq_next = seq_add(conn.remote_seq_next, 1);
+        emit(result, TcpActionKind::SendCloseAck);
+        emit(result, TcpActionKind::CloseConnection);
+        return result;
+    }
+    if (seg.flags.ack) {
+        emit(result, TcpActionKind::Drop);
+        return result;
+    }
+
+    emit(result, TcpActionKind::Drop);
+    return result;
+}
+
+TcpStepResult step_last_ack(TcpConnection&, const TcpSegmentView& seg) {
+    TcpStepResult result{};
+    if (seg.flags.rst) {
+        emit(result, TcpActionKind::Reset);
+        return result;
+    }
+    if (seg.flags.ack && !seg.flags.syn && !has_payload(seg)) {
+        emit(result, TcpActionKind::CloseConnection);
+        return result;
+    }
+    emit(result, TcpActionKind::Drop);
+    return result;
+}
+
 } // namespace
 
 TcpStepResult tcp_step(TcpConnection& conn, const TcpSegmentView& seg) {
@@ -151,9 +195,11 @@ TcpStepResult tcp_step(TcpConnection& conn, const TcpSegmentView& seg) {
         return step_established(conn, seg);
     case TcpConnectionState::CloseWait:
         return step_close_wait(conn, seg);
-    case TcpConnectionState::Closed:
-    case TcpConnectionState::LastAck:
     case TcpConnectionState::TimeWait:
+        return step_time_wait(conn, seg);
+    case TcpConnectionState::LastAck:
+        return step_last_ack(conn, seg);
+    case TcpConnectionState::Closed:
         break;
     }
 

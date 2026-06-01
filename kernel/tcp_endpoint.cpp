@@ -141,6 +141,7 @@ tcp_fsm::TcpFlags outbound_flags_for(tcp_fsm::TcpActionKind kind) {
     case tcp_fsm::TcpActionKind::SendSynAck:
         return tcp_fsm::TcpFlags{.fin = false, .syn = true, .rst = false, .psh = false, .ack = true, .urg = false};
     case tcp_fsm::TcpActionKind::SendAck:
+    case tcp_fsm::TcpActionKind::SendCloseAck:
         return tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = false, .psh = false, .ack = true, .urg = false};
     case tcp_fsm::TcpActionKind::Reset:
         return tcp_fsm::TcpFlags{.fin = false, .syn = false, .rst = true, .psh = false, .ack = false, .urg = false};
@@ -158,6 +159,7 @@ tcp_fsm::TcpFlags outbound_flags_for(tcp_fsm::TcpActionKind kind) {
 bool is_outbound_action(tcp_fsm::TcpActionKind kind) {
     return kind == tcp_fsm::TcpActionKind::SendSynAck ||
            kind == tcp_fsm::TcpActionKind::SendAck ||
+           kind == tcp_fsm::TcpActionKind::SendCloseAck ||
            kind == tcp_fsm::TcpActionKind::Reset;
 }
 
@@ -178,6 +180,58 @@ bool has_action(const tcp_fsm::TcpStepResult& step, tcp_fsm::TcpActionKind kind)
     return false;
 }
 
+uint32_t segment_sequence_length(const tcp_fsm::TcpSegmentView& tcp) {
+    uint32_t length = 0;
+    if (tcp.payload_length <= UINT32_MAX) {
+        length = static_cast<uint32_t>(tcp.payload_length);
+    }
+    if (tcp.flags.syn) {
+        ++length;
+    }
+    if (tcp.flags.fin) {
+        ++length;
+    }
+    return length;
+}
+
+void emit_unmatched_reset(
+    TcpEndpointResult& result,
+    const ipv4_route::Ipv4PacketView& packet,
+    const tcp_fsm::TcpSegmentView& tcp
+) {
+    if (tcp.flags.rst) {
+        return;
+    }
+
+    tcp_fsm::TcpFlags flags{.fin = false, .syn = false, .rst = true, .psh = false, .ack = false, .urg = false};
+    tcp_fsm::TcpSeq seq{.value = 0};
+    tcp_fsm::TcpSeq ack{.value = 0};
+    if (tcp.flags.ack) {
+        seq = tcp.ack;
+    } else {
+        flags.ack = true;
+        ack = tcp_fsm::seq_add(tcp.seq, segment_sequence_length(tcp));
+    }
+
+    emit_outbound(
+        result,
+        TcpOutboundIntent{
+            .kind = tcp_fsm::TcpActionKind::Reset,
+            .connection_index = NO_CONNECTION_INDEX,
+            .local_ip = packet.dst,
+            .remote_ip = packet.src,
+            .local_port = tcp.dst_port,
+            .remote_port = tcp.src_port,
+            .seq = seq,
+            .ack = ack,
+            .flags = flags,
+            .window = 0,
+            .payload = nullptr,
+            .payload_length = 0,
+        }
+    );
+}
+
 template <class Event>
 void apply_lifecycle_event(TcpConnectionSlot& slot, Event event) {
     const tcp_lifecycle::Transition transition = tcp_lifecycle::process(
@@ -190,6 +244,9 @@ void apply_lifecycle_event(TcpConnectionSlot& slot, Event event) {
 }
 
 void apply_lifecycle_transition(TcpConnectionSlot& slot, const tcp_fsm::TcpAction& action) {
+    if (action.kind == tcp_fsm::TcpActionKind::CloseConnection) {
+        return;
+    }
     if (action.kind != tcp_fsm::TcpActionKind::ObserveTransition) {
         return;
     }
@@ -220,7 +277,8 @@ void apply_lifecycle_transition(TcpConnectionSlot& slot, const tcp_fsm::TcpActio
 
 TcpOutboundIntent make_outbound_intent(
     const TcpConnectionSlot& slot,
-    tcp_fsm::TcpActionKind kind
+    tcp_fsm::TcpActionKind kind,
+    size_t connection_index
 ) {
     tcp_fsm::TcpSeq seq = slot.connection.local_seq;
     if (kind == tcp_fsm::TcpActionKind::SendSynAck) {
@@ -228,6 +286,8 @@ TcpOutboundIntent make_outbound_intent(
     }
 
     return TcpOutboundIntent{
+        .kind = kind,
+        .connection_index = connection_index,
         .local_ip = slot.local_ip,
         .remote_ip = slot.remote_ip,
         .local_port = slot.connection.local_port,
@@ -252,7 +312,7 @@ void translate_actions(
         slot.last_event = action.kind;
         apply_lifecycle_transition(slot, action);
         if (is_outbound_action(action.kind)) {
-            emit_outbound(result, make_outbound_intent(slot, action.kind));
+            emit_outbound(result, make_outbound_intent(slot, action.kind, connection_index));
         }
         if (is_event_action(action.kind)) {
             emit_event(result, action, connection_index);
@@ -297,20 +357,50 @@ TcpEndpointResult tcp_endpoint_receive(
     if (existing != NO_CONNECTION_INDEX) {
         TcpEndpointResult result = drop_result(ReceiveResultKind::Delivered);
         result.connection_index = existing;
-        endpoint.slots[existing].last_activity_tick = endpoint.slots[existing].age_ticks;
-        const tcp_fsm::TcpStepResult step = tcp_fsm::tcp_step(endpoint.slots[existing].connection, tcp);
-        translate_actions(result, endpoint.slots[existing], step, existing);
+        TcpConnectionSlot& slot = endpoint.slots[existing];
+        slot.last_activity_tick = slot.age_ticks;
+        const bool closing_state =
+            slot.connection.state == tcp_fsm::TcpConnectionState::LastAck ||
+            slot.connection.state == tcp_fsm::TcpConnectionState::TimeWait;
+        const bool peer_acked_our_fin =
+            closing_state && tcp.flags.ack && tcp_fsm::seq_eq(tcp.ack, slot.connection.local_seq);
+        const tcp_fsm::TcpStepResult step = tcp_fsm::tcp_step(slot.connection, tcp);
+        translate_actions(result, slot, step, existing);
         if (has_action(step, tcp_fsm::TcpActionKind::Reset)) {
             if (tcp_endpoint_release_connection(endpoint, existing, TcpReleaseReason::ResetReceived)) {
                 result.released_connection = true;
                 result.release_reason = TcpReleaseReason::ResetReceived;
             }
         }
+        if (peer_acked_our_fin) {
+            slot.peer_final_ack_seen = true;
+        }
+        if (has_action(step, tcp_fsm::TcpActionKind::SendCloseAck)) {
+            slot.peer_fin_received = true;
+        }
+        const bool passive_close_acknowledged =
+            slot.connection.state == tcp_fsm::TcpConnectionState::LastAck &&
+            slot.peer_final_ack_seen;
+        const bool active_close_acknowledged =
+            slot.connection.state == tcp_fsm::TcpConnectionState::TimeWait &&
+            slot.peer_fin_ack_completed;
+        if (has_action(step, tcp_fsm::TcpActionKind::CloseConnection) &&
+            slot.final_tx_completed &&
+            (active_close_acknowledged || passive_close_acknowledged)) {
+            if (tcp_endpoint_release_connection(endpoint, existing, TcpReleaseReason::FinalTxComplete)) {
+                result.released_connection = true;
+                result.release_reason = TcpReleaseReason::FinalTxComplete;
+            }
+        }
         return result;
     }
 
     if (tcp.dst_port != endpoint.listen_port || !tcp.flags.syn) {
-        return drop_result(ReceiveResultKind::Drop);
+        TcpEndpointResult result = drop_result(ReceiveResultKind::Drop);
+        if (tcp.dst_port == endpoint.listen_port) {
+            emit_unmatched_reset(result, packet, tcp);
+        }
+        return result;
     }
 
     const size_t slot_index = find_free_slot(endpoint);
@@ -323,6 +413,11 @@ TcpEndpointResult tcp_endpoint_receive(
         .lifecycle = {},
         .age_ticks = 0,
         .last_activity_tick = 0,
+        .final_tx_completed = false,
+        .peer_final_ack_seen = false,
+        .peer_fin_received = false,
+        .peer_fin_ack_queued = false,
+        .peer_fin_ack_completed = false,
         .last_event = tcp_fsm::TcpActionKind::Drop,
         .local_ip = packet.dst,
         .remote_ip = packet.src,

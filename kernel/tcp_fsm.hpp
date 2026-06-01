@@ -59,6 +59,7 @@ struct TcpConnection {
 enum class TcpActionKind {
     SendSynAck,
     SendAck,
+    SendCloseAck,
     PublishAccepted,
     PublishReadable,
     PublishClosedByPeer,

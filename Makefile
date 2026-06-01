@@ -129,17 +129,21 @@ run-net-rx:
 	$(MAKE) run QEMU_NETDEV=socket,id=net0,udp=127.0.0.1:5556,localaddr=127.0.0.1:5555
 
 run-net-http: $(ISO)
-	scripts/net-http.sh start
+	@echo "Starting detached Moonshot HTTP QEMU harness; logs and exact QEMU command go under build/net-http."
+	NET_HTTP_DETACH=1 scripts/net-http.sh start
 
 smoke-net-http:
+	@echo "Running Moonshot HTTP smoke probe against HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."
 	scripts/net-http.sh smoke
 
 stop-net-http:
+	@echo "Stopping Moonshot HTTP QEMU harness, if running."
 	scripts/net-http.sh stop
 
 stop-qemu: stop-net-http
 
 diagnose-net-http:
+	@echo "Diagnosing Moonshot HTTP QEMU harness for HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."
 	scripts/net-http.sh diagnose
 
 probe-net:
