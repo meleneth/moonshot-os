@@ -1298,23 +1298,6 @@ virtio_net::TransmitResult send_ethernet_frame(
     net.tx.desc[TX_PAYLOAD_DESC].next = 0;
     serial::write("virtio-net TX descriptors prepared\n");
 
-    if (closes_tcp_connection) {
-        const net_dispatch::NetDispatchResult result =
-            net_dispatch::net_tcp_final_tx_submitted(net_stack, connection_index, tcp_payload_length);
-        handle_net_dispatch_result(result);
-        if (has_drop_action(result)) {
-            serial::write("virtio-net TCP final TX submit rejected\n");
-            fail_current_tx_attempt(closes_tcp_connection, connection_index);
-            const net_dispatch::NetDispatchResult aborted = net_dispatch::net_tcp_abort_connection(
-                net_stack,
-                connection_index,
-                tcp_endpoint::TcpReleaseReason::TxAbort
-            );
-            handle_net_dispatch_result(aborted);
-            return virtio_net::TransmitResult::Rejected;
-        }
-    }
-
     net.tx.avail->ring[net.tx.avail->idx % net.tx.size] = TX_HEADER_DESC;
     net.tx.avail->idx = static_cast<uint16_t>(net.tx.avail->idx + 1);
     tcp_tx_lifecycle::Transition submitted =
@@ -1328,6 +1311,15 @@ virtio_net::TransmitResult send_ethernet_frame(
     net.tx_completes_close_ack = completes_close_ack;
     net.tx_connection_index =
         (closes_tcp_connection || completes_close_ack) ? connection_index : static_cast<size_t>(-1);
+    if (closes_tcp_connection) {
+        const net_dispatch::NetDispatchResult result =
+            net_dispatch::net_tcp_final_tx_submitted(net_stack, connection_index, tcp_payload_length);
+        handle_net_dispatch_result(result);
+        if (has_drop_action(result)) {
+            serial::write("virtio-net TCP final TX submit rejected after virtqueue submit\n");
+            return virtio_net::TransmitResult::Rejected;
+        }
+    }
     if (completes_close_ack) {
         const net_dispatch::NetDispatchResult result =
             net_dispatch::net_tcp_close_ack_submitted(net_stack, connection_index);
@@ -1351,25 +1343,18 @@ void flush_pending_tx() {
         return;
     }
 
-    uint8_t frame[FRAME_BUFFER_SIZE]{};
     const uint32_t frame_size = net.pending_tx_size;
     const bool closes_tcp_connection = net.pending_tx_closes_tcp_connection;
     const bool completes_close_ack = net.pending_tx_completes_close_ack;
     const size_t connection_index = net.pending_tx_connection_index;
     const uint32_t tcp_payload_length = net.pending_tx_payload_length;
-    memcpy_local(frame, net.pending_tx_frame, frame_size);
 
     tcp_tx_lifecycle::Transition replay =
         tcp_tx_lifecycle::process(net.pending_tx_lifecycle, tcp_tx_lifecycle::Event::ReplayDeferred);
     log_tx_lifecycle_transition("deferred", replay, closes_tcp_connection, connection_index);
-    const tcp_tx_lifecycle::Transition cleared =
-        tcp_tx_lifecycle::process(net.pending_tx_lifecycle, tcp_tx_lifecycle::Event::Clear);
-    log_tx_lifecycle_transition("deferred", cleared, closes_tcp_connection, connection_index);
-    net.pending_tx_size = 0;
-    net.pending_tx_closes_tcp_connection = false;
-    net.pending_tx_completes_close_ack = false;
-    net.pending_tx_connection_index = static_cast<size_t>(-1);
-    net.pending_tx_payload_length = 0;
+    if (!replay.valid) {
+        return;
+    }
 
     serial::write("virtio-net TX retry");
     if (closes_tcp_connection) {
@@ -1378,7 +1363,7 @@ void flush_pending_tx() {
     }
     serial::write("\n");
     if (send_ethernet_frame(
-            frame,
+            net.pending_tx_frame,
             frame_size,
             closes_tcp_connection,
             completes_close_ack,
@@ -1387,7 +1372,27 @@ void flush_pending_tx() {
         ) ==
         virtio_net::TransmitResult::Rejected) {
         serial::write("virtio-net TX retry failed\n");
+        tcp_tx_lifecycle::Transition failed =
+            tcp_tx_lifecycle::process(net.pending_tx_lifecycle, tcp_tx_lifecycle::Event::SubmitFailed);
+        log_tx_lifecycle_transition("deferred", failed, closes_tcp_connection, connection_index);
+        failed = tcp_tx_lifecycle::process(net.pending_tx_lifecycle, tcp_tx_lifecycle::Event::Clear);
+        log_tx_lifecycle_transition("deferred", failed, closes_tcp_connection, connection_index);
+        net.pending_tx_size = 0;
+        net.pending_tx_closes_tcp_connection = false;
+        net.pending_tx_completes_close_ack = false;
+        net.pending_tx_connection_index = static_cast<size_t>(-1);
+        net.pending_tx_payload_length = 0;
+        return;
     }
+
+    const tcp_tx_lifecycle::Transition cleared =
+        tcp_tx_lifecycle::process(net.pending_tx_lifecycle, tcp_tx_lifecycle::Event::Clear);
+    log_tx_lifecycle_transition("deferred", cleared, closes_tcp_connection, connection_index);
+    net.pending_tx_size = 0;
+    net.pending_tx_closes_tcp_connection = false;
+    net.pending_tx_completes_close_ack = false;
+    net.pending_tx_connection_index = static_cast<size_t>(-1);
+    net.pending_tx_payload_length = 0;
 }
 
 void send_dummy_broadcast() {

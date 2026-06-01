@@ -157,16 +157,83 @@ is_pid_zombie() {
 process_state() {
     local pid="$1"
     if [[ -z "$pid" ]]; then
-        echo "none"
+        echo "unknown_no_pid"
     elif is_pid_zombie "$pid"; then
-        echo "zombie"
+        echo "not_running"
     elif is_pid_running "$pid"; then
         echo "running"
     elif [[ -d "/proc/$pid" ]]; then
         echo "running"
     else
+        echo "unknown_unobservable"
+    fi
+}
+
+qemu_process_state() {
+    local pid="$1"
+    if [[ -f "$QEMU_EXIT_LOG" ]]; then
+        echo "exited_captured"
+        return
+    fi
+    process_state "$pid"
+}
+
+qemu_pid_visibility() {
+    local pid="$1"
+    if [[ -z "$pid" ]]; then
+        echo "no_pid"
+    elif is_pid_running "$pid" || [[ -d "/proc/$pid" ]]; then
+        echo "visible"
+    else
+        echo "unobservable"
+    fi
+}
+
+qemu_state_source() {
+    local pid="$1"
+    if [[ -f "$QEMU_EXIT_LOG" ]]; then
+        echo "supervisor_exit"
+    elif [[ -n "$(qemu_stderr_signal_line)" ]]; then
+        echo "qemu_stderr"
+    elif [[ -z "$pid" ]]; then
+        echo "pidfile"
+    elif is_pid_running "$pid" || [[ -d "/proc/$pid" ]]; then
+        echo "ps"
+    else
         echo "unknown"
     fi
+}
+
+qemu_exit_confidence() {
+    local pid="$1"
+    if [[ -f "$QEMU_EXIT_LOG" ]]; then
+        echo "high"
+    elif harness_kill_recorded_for_pid "$pid"; then
+        echo "high"
+    elif [[ -n "$(qemu_stderr_signal_line)" ]]; then
+        echo "high"
+    elif [[ -z "$pid" ]]; then
+        echo "none"
+    elif [[ "$(qemu_process_state "$pid")" == "not_running" ]]; then
+        echo "medium"
+    else
+        echo "none"
+    fi
+}
+
+qemu_exit_evidence_present() {
+    local pid="$1"
+    [[ -f "$QEMU_EXIT_LOG" ]] ||
+        [[ -n "$(qemu_stderr_signal_line)" ]] ||
+        harness_kill_recorded_for_pid "$pid" ||
+        [[ "$(qemu_process_state "$pid")" == "not_running" ]]
+}
+
+qemu_definitely_exited() {
+    local pid="$1"
+    local state
+    state="$(qemu_process_state "$pid")"
+    [[ "$state" == "exited_captured" || "$state" == "not_running" ]]
 }
 
 process_command_line() {
@@ -253,6 +320,8 @@ classify_pre_curl_qemu_exit() {
     signal_line="$(qemu_stderr_signal_line)"
     local killer_pid
     killer_pid="$(qemu_stderr_killer_pid)"
+    local state
+    state="$(qemu_process_state "$pid")"
 
     if harness_kill_recorded_for_pid "$pid"; then
         echo "  1b. QEMU was terminated by harness/bash before curl"
@@ -269,11 +338,23 @@ classify_pre_curl_qemu_exit() {
         return
     fi
     if [[ -f "$QEMU_EXIT_LOG" ]]; then
-        echo "  1a. QEMU exited/crashed on its own before curl"
+        if [[ -f "$QEMU_EXIT_REASON_LOG" ]] && grep -q "intentional_harness_kill=yes" "$QEMU_EXIT_REASON_LOG"; then
+            echo "  1b. QEMU was terminated by harness/bash before curl"
+        else
+            echo "  1a. QEMU exited/crashed on its own before curl"
+        fi
         echo "  QEMU exit code: $(cat "$QEMU_EXIT_LOG")"
         if [[ -n "$signal_line" ]]; then
             echo "  qemu stderr: $signal_line"
         fi
+        return
+    fi
+    if [[ "$state" == "unknown_unobservable" ]]; then
+        echo "  QEMU PID visibility unknown due to permissions; not classifying as exited"
+        return
+    fi
+    if [[ "$state" == "unknown_no_pid" ]]; then
+        echo "  QEMU PID unavailable; no exit classification without supervisor/stderr evidence"
         return
     fi
     echo "  1c. QEMU exit reason unknown before curl"
@@ -550,8 +631,8 @@ wait_for_host_listener() {
     local i
     for ((i = 0; i < ticks; ++i)); do
         local state
-        state="$(process_state "$pid")"
-        if [[ "$state" == "none" || "$state" == "not running" || "$state" == "zombie" ]]; then
+        state="$(qemu_process_state "$pid")"
+        if [[ "$state" == "exited_captured" || "$state" == "not_running" ]]; then
             echo "QEMU exited while waiting for host listener."
             return 2
         fi
@@ -570,7 +651,10 @@ print_smoke_snapshot() {
     echo "smoke snapshot: $label"
     echo "timestamp: $(now_utc)"
     echo "QEMU pid: ${pid:-none}"
-    echo "QEMU state: $(process_state "${pid:-}")"
+    echo "QEMU state: $(qemu_process_state "${pid:-}")"
+    echo "qemu_pid_visibility: $(qemu_pid_visibility "${pid:-}")"
+    echo "qemu_state_source: $(qemu_state_source "${pid:-}")"
+    echo "qemu_exit_confidence: $(qemu_exit_confidence "${pid:-}")"
     if [[ -f "$QEMU_EXIT_LOG" ]]; then
         echo "QEMU captured exit code: $(cat "$QEMU_EXIT_LOG")"
     else
@@ -609,15 +693,20 @@ classify_smoke_result() {
 
     echo
     echo "smoke classification:"
-    if [[ "$qemu_state_before" == "none" || "$qemu_state_before" == "not running" || "$qemu_state_before" == "zombie" ]]; then
+    if [[ "$qemu_state_before" == "unknown_no_pid" ||
+          "$qemu_state_before" == "not_running" ||
+          "$qemu_state_before" == "exited_captured" ]]; then
         classify_pre_curl_qemu_exit "$(pid_from_file || true)"
         return
     fi
     if [[ "$listener_before" != "yes" ]]; then
         echo "  2. Host forwarding never bound/listened before curl"
+        if [[ "$qemu_state_before" == "unknown_unobservable" ]]; then
+            echo "  note: QEMU PID visibility unknown due to permissions"
+        fi
         return
     fi
-    if [[ "$qemu_state_after" == "none" || "$qemu_state_after" == "not running" || "$qemu_state_after" == "zombie" ]]; then
+    if [[ "$qemu_state_after" == "not_running" || "$qemu_state_after" == "exited_captured" ]]; then
         echo "  1. QEMU process exited/crashed during curl"
         local signal_line
         signal_line="$(qemu_stderr_signal_line)"
@@ -677,12 +766,14 @@ diagnose() {
         echo "PID file contents: not present"
     fi
     local qemu_state
-    qemu_state="$(process_state "${pid:-}")"
+    qemu_state="$(qemu_process_state "${pid:-}")"
     if [[ "$qemu_state" == "running" ]]; then
         echo "recorded QEMU: running pid $pid"
-    elif [[ "$qemu_state" == "unknown" && -n "${pid:-}" ]]; then
+    elif [[ "$qemu_state" == "unknown_unobservable" && -n "${pid:-}" ]]; then
         echo "recorded QEMU: pid $pid visibility unknown from this shell"
         echo "recorded QEMU: process may still be alive when launched from a different privilege/session context"
+    elif [[ "$qemu_state" == "exited_captured" && -n "${pid:-}" ]]; then
+        echo "recorded QEMU: pid $pid exit captured by supervisor"
     elif [[ -n "${pid:-}" ]]; then
         echo "recorded QEMU: pid $pid is $qemu_state"
         if [[ ! -f "$QEMU_EXIT_LOG" ]]; then
@@ -704,7 +795,7 @@ diagnose() {
     supervisor_state="$(process_state "${supervisor_pid:-}")"
     if [[ "$supervisor_state" == "running" ]]; then
         echo "recorded supervisor: running pid $supervisor_pid"
-    elif [[ "$supervisor_state" == "unknown" && -n "${supervisor_pid:-}" ]]; then
+    elif [[ "$supervisor_state" == "unknown_unobservable" && -n "${supervisor_pid:-}" ]]; then
         echo "recorded supervisor: pid $supervisor_pid visibility unknown from this shell"
     elif [[ -n "${supervisor_pid:-}" ]]; then
         echo "recorded supervisor: pid $supervisor_pid is $supervisor_state"
@@ -790,7 +881,7 @@ classify_failure() {
     local current_pid
     current_pid="$(pid_from_file || true)"
     local current_state
-    current_state="$(process_state "${current_pid:-}")"
+    current_state="$(qemu_process_state "${current_pid:-}")"
     if [[ "$current_state" == "running" ]]; then
         echo "  QEMU is running; no early-exit failure classified"
         if [[ -f "$SERIAL_LOG" && -s "$SERIAL_LOG" ]]; then
@@ -799,7 +890,7 @@ classify_failure() {
             echo "  guest has not emitted serial output yet"
         fi
         return
-    elif [[ "$current_state" == "unknown" ]]; then
+    elif [[ "$current_state" == "unknown_unobservable" ]]; then
         echo "  QEMU pid visibility is unknown from this shell; not classifying as disappeared"
         echo "  use listener checks, smoke report, or an escalated diagnose/stop for process truth"
         if [[ -f "$SERIAL_LOG" && -s "$SERIAL_LOG" ]]; then
@@ -826,11 +917,11 @@ classify_failure() {
          ! grep -q "qemu exit status=" "$QEMU_LIFECYCLE_LOG" &&
          [[ -n "$(supervisor_pid_from_file || true)" ]] &&
          [[ "$(process_state "$(supervisor_pid_from_file || true)")" != "running" ]] &&
-         [[ "$(process_state "$(supervisor_pid_from_file || true)")" != "unknown" ]]; then
+         [[ "$(process_state "$(supervisor_pid_from_file || true)")" != "unknown_unobservable" ]]; then
         echo "  supervisor disappeared before recording QEMU exit; detached process likely killed externally"
     elif [[ -n "$(pid_from_file || true)" ]] &&
-         [[ "$(process_state "$(pid_from_file || true)")" != "running" ]] &&
-         [[ "$(process_state "$(pid_from_file || true)")" != "unknown" ]]; then
+         [[ "$(qemu_process_state "$(pid_from_file || true)")" != "running" ]] &&
+         [[ "$(qemu_process_state "$(pid_from_file || true)")" != "unknown_unobservable" ]]; then
         echo "  QEMU launched but disappeared before the supervisor captured an exit reason"
     else
         echo "  no specific failure classified from current logs"
@@ -969,7 +1060,7 @@ start() {
     for ((i = 0; i < ticks; ++i)); do
         sleep 0.1
         qemu_pid="$(pid_from_file || true)"
-        if [[ -n "$qemu_pid" ]] && [[ "$(process_state "$qemu_pid")" != "running" ]]; then
+        if [[ -n "$qemu_pid" ]] && qemu_definitely_exited "$qemu_pid"; then
             if [[ -f "$QEMU_EXIT_LOG" ]]; then
                 report_startup_failure "$qemu_pid" "$(cat "$QEMU_EXIT_LOG")"
                 exit "$(cat "$QEMU_EXIT_LOG")"
@@ -983,7 +1074,7 @@ start() {
                 exit "$qemu_status"
             fi
         fi
-        if [[ "${NET_HTTP_DETACH:-0}" == "1" && -n "${supervisor_pid:-}" && "$(process_state "$supervisor_pid")" != "running" && -z "$qemu_pid" ]]; then
+        if [[ "${NET_HTTP_DETACH:-0}" == "1" && -n "${supervisor_pid:-}" && "$(process_state "$supervisor_pid")" == "not_running" && -z "$qemu_pid" ]]; then
             echo "QEMU supervisor exited before writing QEMU PID."
             diagnose
             exit 1
@@ -994,8 +1085,10 @@ start() {
     done
 
     qemu_pid="$(pid_from_file || true)"
-    if [[ "$(process_state "${qemu_pid:-}")" == "running" ]]; then
+    if [[ "$(qemu_process_state "${qemu_pid:-}")" == "running" ]]; then
         echo "QEMU still running after launch: yes"
+    elif [[ "$(qemu_process_state "${qemu_pid:-}")" == "unknown_unobservable" ]]; then
+        echo "QEMU still running after launch: visibility unknown"
     else
         echo "QEMU still running after launch: no"
     fi
@@ -1016,7 +1109,7 @@ start() {
     if [[ "${NET_HTTP_DETACH:-0}" == "1" ]]; then
         sleep 0.2
         qemu_pid="$(pid_from_file || true)"
-        if [[ "$(process_state "${qemu_pid:-}")" != "running" ]]; then
+        if qemu_definitely_exited "${qemu_pid:-}"; then
             echo "Detached QEMU exited after startup probe; supervisor should have captured the exit."
             if [[ -f "$QEMU_EXIT_LOG" ]]; then
                 report_startup_failure "${qemu_pid:-unknown}" "$(cat "$QEMU_EXIT_LOG")"
@@ -1035,7 +1128,7 @@ start() {
         echo "warning: QEMU is running but virtio readiness was not observed yet; keeping blocking mode attached for manual diagnostics."
     fi
 
-    if [[ "$(process_state "${qemu_pid:-}")" != "running" ]]; then
+    if qemu_definitely_exited "${qemu_pid:-}"; then
         echo "QEMU exited immediately; startup failed."
         diagnose
         exit 1
@@ -1070,8 +1163,11 @@ smoke() {
     local pid
     pid="$(pid_from_file || true)"
     local qemu_state_before
-    qemu_state_before="$(process_state "${pid:-}")"
-    if [[ -z "${pid:-}" || "$qemu_state_before" == "none" || "$qemu_state_before" == "not running" || "$qemu_state_before" == "zombie" ]]; then
+    qemu_state_before="$(qemu_process_state "${pid:-}")"
+    if [[ -z "${pid:-}" ||
+          "$qemu_state_before" == "unknown_no_pid" ||
+          "$qemu_state_before" == "not_running" ||
+          "$qemu_state_before" == "exited_captured" ]]; then
         echo "QEMU is not running before smoke probe; refusing to report this as a curl-only failure."
         print_smoke_snapshot "qemu-not-running-before-curl" "${pid:-}" | tee -a "$SMOKE_REPORT_LOG"
         {
@@ -1111,6 +1207,9 @@ smoke() {
             echo
             echo "smoke classification:"
             echo "  2. Host forwarding never bound/listened before curl"
+            if [[ "$qemu_state_before" == "unknown_unobservable" ]]; then
+                echo "  note: QEMU PID visibility unknown due to permissions"
+            fi
         } | tee -a "$SMOKE_REPORT_LOG"
         diagnose
         exit 1
@@ -1146,7 +1245,7 @@ smoke() {
     echo "curl exit code: $status" | tee -a "$SMOKE_REPORT_LOG"
 
     local qemu_state_after
-    qemu_state_after="$(process_state "$pid")"
+    qemu_state_after="$(qemu_process_state "$pid")"
     local connected="no"
     if [[ -f "$output" ]] && grep -q "Connected to" "$output"; then
         connected="yes"

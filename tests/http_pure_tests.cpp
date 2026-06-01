@@ -1025,6 +1025,130 @@ TEST_CASE("TCP TX lifecycle models deferred final TX replay and failure") {
     CHECK(metrics::value(metrics::Counter::TcpTxLifecycleInvalidTransitionTotal) == invalid_before + 1);
 }
 
+TEST_CASE("TCP TX lifecycle replays deferred final frame into submitted lane") {
+    tcp_tx_lifecycle::Lifecycle deferred{};
+    tcp_tx_lifecycle::Lifecycle submitted{};
+    const size_t final_connection = 3;
+    const uint32_t final_payload_length = 61;
+    size_t replay_connection = static_cast<size_t>(-1);
+    uint32_t replay_payload_length = 0;
+
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::QueueFrame).valid);
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::SubmitDeferred).to ==
+            tcp_tx_lifecycle::State::Deferred);
+
+    const tcp_tx_lifecycle::Transition replay =
+        tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::ReplayDeferred);
+    REQUIRE(replay.valid);
+    CHECK(replay.from == tcp_tx_lifecycle::State::Deferred);
+    CHECK(replay.to == tcp_tx_lifecycle::State::Queued);
+    replay_connection = final_connection;
+    replay_payload_length = final_payload_length;
+
+    REQUIRE(tcp_tx_lifecycle::process(submitted, tcp_tx_lifecycle::Event::SubmitAttempted).to ==
+            tcp_tx_lifecycle::State::Queued);
+    const tcp_tx_lifecycle::Transition physical_submit =
+        tcp_tx_lifecycle::process(submitted, tcp_tx_lifecycle::Event::SubmitSucceeded);
+    REQUIRE(physical_submit.valid);
+    CHECK(physical_submit.from == tcp_tx_lifecycle::State::Queued);
+    CHECK(physical_submit.to == tcp_tx_lifecycle::State::Submitted);
+    CHECK(replay_connection == final_connection);
+    CHECK(replay_payload_length == final_payload_length);
+
+    const tcp_tx_lifecycle::Transition clear_deferred =
+        tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::Clear);
+    CHECK(clear_deferred.valid);
+    CHECK(clear_deferred.to == tcp_tx_lifecycle::State::Idle);
+    CHECK(submitted.state == tcp_tx_lifecycle::State::Submitted);
+    CHECK(deferred.invalid_transition_count == 0);
+    CHECK(submitted.invalid_transition_count == 0);
+}
+
+TEST_CASE("TCP TX lifecycle failed replay does not clear before submit failure") {
+    tcp_tx_lifecycle::Lifecycle deferred{};
+    size_t replay_connection = 7;
+    uint32_t replay_payload_length = 128;
+
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::QueueFrame).valid);
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::SubmitDeferred).to ==
+            tcp_tx_lifecycle::State::Deferred);
+    REQUIRE(tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::ReplayDeferred).to ==
+            tcp_tx_lifecycle::State::Queued);
+    CHECK(replay_connection == 7);
+    CHECK(replay_payload_length == 128);
+
+    const tcp_tx_lifecycle::Transition failed =
+        tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::SubmitFailed);
+    REQUIRE(failed.valid);
+    CHECK(failed.from == tcp_tx_lifecycle::State::Queued);
+    CHECK(failed.to == tcp_tx_lifecycle::State::Failed);
+    const tcp_tx_lifecycle::Transition cleared =
+        tcp_tx_lifecycle::process(deferred, tcp_tx_lifecycle::Event::Clear);
+    CHECK(cleared.valid);
+    CHECK(cleared.to == tcp_tx_lifecycle::State::Idle);
+    CHECK(deferred.invalid_transition_count == 0);
+}
+
+TEST_CASE("TCP close transition waits until physical final TX submit succeeds") {
+    constexpr ipv4_route::Ipv4Address local_ip = ipv4_route::ipv4_addr(10, 0, 2, 15);
+    constexpr ipv4_route::Ipv4Address remote_ip = ipv4_route::ipv4_addr(10, 0, 2, 2);
+    const uint8_t payload[] = {'O', 'K'};
+    net_dispatch::NetStack stack =
+        net_dispatch::make_stack(mac(0x02, 0x4d, 0x53, 0, 0, 1), local_ip, 80);
+    stack.arp_cache.entries[0] = arp::ArpCacheEntry{
+        .ip = remote_ip,
+        .mac = mac(0x52, 0x54, 0, 0x12, 0x34, 0x56),
+        .state = arp::ArpCacheEntryState::Resolved,
+        .age_ticks = 0,
+    };
+    stack.tcp_endpoint.slots[0] = tcp_endpoint::TcpConnectionSlot{
+        .in_use = true,
+        .lifecycle = tcp_slot_lifecycle(tcp_fsm::TcpConnectionState::Established),
+        .local_ip = local_ip,
+        .remote_ip = remote_ip,
+        .connection = tcp_fsm::TcpConnection{
+            .state = tcp_fsm::TcpConnectionState::Established,
+            .local_port = 80,
+            .remote_port = 49152,
+            .local_seq = tcp_fsm::TcpSeq{.value = 0x1001},
+            .remote_seq_next = tcp_fsm::TcpSeq{.value = 102},
+            .trace_id = 1,
+        },
+    };
+
+    const net_dispatch::NetDispatchResult result =
+        net_dispatch::net_send_tcp_payload_and_close(stack, 0, payload, sizeof(payload));
+    const size_t tx_action = first_transmit_action(result);
+    REQUIRE(tx_action != static_cast<size_t>(-1));
+    CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::Established);
+    CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::Established);
+
+    tcp_tx_lifecycle::Lifecycle physical{};
+    REQUIRE(tcp_tx_lifecycle::process(physical, tcp_tx_lifecycle::Event::SubmitAttempted).to ==
+            tcp_tx_lifecycle::State::Queued);
+    REQUIRE(tcp_tx_lifecycle::process(physical, tcp_tx_lifecycle::Event::SubmitFailed).to ==
+            tcp_tx_lifecycle::State::Failed);
+    REQUIRE(tcp_tx_lifecycle::process(physical, tcp_tx_lifecycle::Event::Clear).to ==
+            tcp_tx_lifecycle::State::Idle);
+    CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::Established);
+    CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::Established);
+
+    REQUIRE(tcp_tx_lifecycle::process(physical, tcp_tx_lifecycle::Event::SubmitAttempted).to ==
+            tcp_tx_lifecycle::State::Queued);
+    REQUIRE(tcp_tx_lifecycle::process(physical, tcp_tx_lifecycle::Event::SubmitSucceeded).to ==
+            tcp_tx_lifecycle::State::Submitted);
+    const net_dispatch::NetDispatchResult submitted =
+        net_dispatch::net_tcp_final_tx_submitted(
+            stack,
+            0,
+            static_cast<uint32_t>(result.actions[tx_action].payload_length)
+        );
+    CHECK(submitted.action_count >= 1);
+    CHECK(stack.tcp_endpoint.slots[0].connection.state == tcp_fsm::TcpConnectionState::TimeWait);
+    CHECK(stack.tcp_endpoint.slots[0].lifecycle.state == tcp_lifecycle::SlotState::TimeWait);
+    CHECK(physical.invalid_transition_count == 0);
+}
+
 TEST_CASE("HTTP event completion distinguishes submitted and deferred final TX") {
     http_lifecycle::DeferredResponseCompletion immediate{};
     CHECK(http_lifecycle::request_event_finish(immediate, 7) ==
