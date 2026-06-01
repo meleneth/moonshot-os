@@ -6,43 +6,32 @@ ISO := $(BUILD)/moonshot.iso
 QEMU_NETDEV ?= user,id=net0
 QEMU_NET_DEVICE ?= virtio-net-pci,netdev=net0,disable-modern=on
 
-CXX := g++
-NM := nm
-
-KERNEL_BASE_SRCS := $(filter-out kernel/sml_smoke.cpp,$(shell find kernel -name '*.cpp' | sort))
-KERNEL_SRCS := $(KERNEL_BASE_SRCS)
-KERNEL_EXTRA_DEPS :=
 HOST_TEST_BUILD := $(BUILD)/cpm-host-tests
-
-KERNEL_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
-	-fno-stack-protector -fno-pie -no-pie \
-	-mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
-	-Wall -Wextra -O2 -g \
-	-nostdlib -static \
-	-DMOONSHOT_KERNEL_ABI \
-	-Ithird_party/sml/include
-
-USER_CXXFLAGS := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti \
-	-fno-stack-protector -fno-pie -no-pie \
-	-mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
-	-Wall -Wextra -O2 -g \
-	-nostdlib -static
+FREESTANDING_BUILD := $(BUILD)/cmake-freestanding
+MOONSHOT_TEST_BAD_KERNEL_ACCESS_CMAKE := OFF
+MOONSHOT_HTTP_LIFECYCLE_TEST_CMAKE := OFF
+MOONSHOT_SML_TEST_CMAKE := OFF
 
 ifeq ($(MOONSHOT_TEST_BAD_KERNEL_ACCESS),1)
-USER_CXXFLAGS += -DMOONSHOT_TEST_BAD_KERNEL_ACCESS
+MOONSHOT_TEST_BAD_KERNEL_ACCESS_CMAKE := ON
 endif
 
 ifeq ($(MOONSHOT_HTTP_LIFECYCLE_TEST),1)
-USER_CXXFLAGS += -DMOONSHOT_HTTP_LIFECYCLE_TEST
+MOONSHOT_HTTP_LIFECYCLE_TEST_CMAKE := ON
 endif
 
 ifeq ($(MOONSHOT_SML_TEST),1)
-KERNEL_SRCS += kernel/sml_smoke.cpp
-KERNEL_CXXFLAGS += -DMOONSHOT_SML_TEST
-KERNEL_EXTRA_DEPS += third_party/sml/include/boost/sml.hpp
+MOONSHOT_SML_TEST_CMAKE := ON
 endif
 
-.PHONY: all iso run run-net-rx run-net-http run-virtualbox-net smoke-virtualbox-net stop-virtualbox-net smoke-net-http smoke-net-http-repeat smoke-net-http-repeat-100 smoke-net-http-repeat-close smoke-net-http-repeat-short-timeout stop-net-http stop-qemu diagnose-net-http probe-net run-metrics run-uefi test clean check-limine
+FREESTANDING_CMAKE_OPTIONS := \
+	-DMOONSHOT_BUILD_FREESTANDING_ELFS=ON \
+	-DMOONSHOT_BUILD_HOST_TESTS=OFF \
+	-DMOONSHOT_TEST_BAD_KERNEL_ACCESS=$(MOONSHOT_TEST_BAD_KERNEL_ACCESS_CMAKE) \
+	-DMOONSHOT_HTTP_LIFECYCLE_TEST=$(MOONSHOT_HTTP_LIFECYCLE_TEST_CMAKE) \
+	-DMOONSHOT_SML_TEST=$(MOONSHOT_SML_TEST_CMAKE)
+
+.PHONY: all iso freestanding-elves run run-net-rx run-net-http run-virtualbox-net smoke-virtualbox-net stop-virtualbox-net smoke-net-http smoke-net-http-repeat smoke-net-http-repeat-100 smoke-net-http-repeat-close smoke-net-http-repeat-short-timeout stop-net-http stop-qemu diagnose-net-http probe-net run-metrics run-uefi test clean check-limine
 
 all: $(ISO)
 
@@ -58,24 +47,17 @@ check-limine:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/hello.elf: user/hello.cpp user/moonshot_runtime.hpp user/user_linker.ld shared/moonshot_abi.hpp | $(BUILD)
-	$(CXX) $(USER_CXXFLAGS) -Ishared -T user/user_linker.ld -o $@ user/hello.cpp
+freestanding-elves: | $(BUILD)
+	cmake -S . -B $(FREESTANDING_BUILD) $(FREESTANDING_CMAKE_OPTIONS)
+	cmake --build $(FREESTANDING_BUILD) --target kernel_elf hello_elf initial_web_response_elf
 
-$(BUILD)/initial_web_response.elf: user/initial_web_response.cpp user/moonshot_runtime.hpp user/user_linker.ld shared/moonshot_abi.hpp | $(BUILD)
-	$(CXX) $(USER_CXXFLAGS) -Ishared -T user/user_linker.ld -o $@ user/initial_web_response.cpp
-
-$(BUILD)/kernel.elf: $(KERNEL_SRCS) $(KERNEL_EXTRA_DEPS) kernel/linker.ld kernel/limine.h shared/moonshot_abi.hpp | $(BUILD)
-	$(CXX) $(KERNEL_CXXFLAGS) -Ikernel -Ishared -T kernel/linker.ld -o $@ $(KERNEL_SRCS)
-	@if $(NM) -C -u $@ | grep -E '(^|[[:space:]])(malloc|free|operator new|operator delete|__cxa_throw|__cxa_allocate_exception|__gxx_personality_v0|typeinfo|vtable|__cxa_pure_virtual)($|[[:space:]])'; then \
-		echo "kernel link requires forbidden runtime support"; \
-		exit 1; \
-	fi
+$(BUILD)/kernel.elf $(BUILD)/hello.elf $(BUILD)/initial_web_response.elf: freestanding-elves
 
 $(HOST_TEST_BUILD)/CMakeCache.txt: CMakeLists.txt cmake/GetCPM.cmake | $(BUILD)
 	cmake -S . -B $(HOST_TEST_BUILD)
 
 test: | $(BUILD)
-	cmake -S . -B $(HOST_TEST_BUILD)
+	cmake -S . -B $(HOST_TEST_BUILD) -DMOONSHOT_BUILD_FREESTANDING_ELFS=OFF -DMOONSHOT_BUILD_HOST_TESTS=ON
 	cmake --build $(HOST_TEST_BUILD)
 	ctest --test-dir $(HOST_TEST_BUILD) --output-on-failure
 
