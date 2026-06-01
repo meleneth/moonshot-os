@@ -4,6 +4,11 @@
 
 namespace tcp_release_lifecycle {
 
+// Ownership boundary:
+// - TCP protocol state (Established, CloseWait, LastAck, TimeWait) lives in tcp_lifecycle/tcp_fsm.
+// - Device TX occupancy and deferred frame replay live in virtio_net/tcp_tx_lifecycle.
+// - This lifecycle owns only release sequencing: which semantic close events have happened,
+//   what close event is still blocking slot release, and whether release is now allowed.
 enum class State {
     Open,
     AwaitingFinalTx,

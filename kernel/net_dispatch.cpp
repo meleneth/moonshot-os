@@ -848,6 +848,8 @@ NetDispatchResult net_tcp_tick(NetStack& stack) {
             continue;
         }
         if (slot.lifecycle.state == tcp_lifecycle::SlotState::Free) {
+            // Invariant repair only: this slot is already protocol-Free. Normal
+            // close readiness must flow through tcp_release_lifecycle before this.
             stack.tcp_endpoint.slots[i] = tcp_endpoint::TcpConnectionSlot{};
             emit_tcp_lifecycle_action(
                 result,

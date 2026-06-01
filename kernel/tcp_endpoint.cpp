@@ -486,7 +486,7 @@ bool tcp_endpoint_release_connection(TcpEndpoint& endpoint, size_t connection_in
         }
         tcp_release_lifecycle::on_release_requested(slot.release_lifecycle);
     } else {
-        tcp_release_lifecycle::on_release_requested(slot.release_lifecycle);
+        return false;
     }
     if (!tcp_release_lifecycle::can_release(slot.release_lifecycle)) {
         return false;
@@ -537,6 +537,8 @@ size_t tcp_endpoint_tick(TcpEndpoint& endpoint) {
             continue;
         }
         if (slot.lifecycle.state == tcp_lifecycle::SlotState::Free) {
+            // Invariant repair only: protocol state is already Free, so there is
+            // no close/release sequence left for tcp_release_lifecycle to decide.
             endpoint.slots[i] = TcpConnectionSlot{};
             ++released;
             continue;

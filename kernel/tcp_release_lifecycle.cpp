@@ -44,65 +44,55 @@ struct ReleaseMachine {
             *state<Initial> + event<Start> = state<Initial>,
              state<Open> + event<FinalTxQueued> = state<FinalTxPending>,
              state<Open> + event<PeerFinReceived> = state<AwaitingFinalTx>,
-             state<Open> + event<ReleaseRequested> = state<Releasable>,
              state<Open> + event<ResetOrFailure> = state<Failed>,
              state<Open> + event<TimeoutExpired> = state<Failed>,
 
              state<AwaitingFinalTx> + event<FinalTxQueued> = state<FinalTxPendingAfterPeerFin>,
              state<AwaitingFinalTx> + event<PeerFinReceived> = state<AwaitingFinalTx>,
-             state<AwaitingFinalTx> + event<ReleaseRequested> = state<Releasable>,
              state<AwaitingFinalTx> + event<ResetOrFailure> = state<Failed>,
              state<AwaitingFinalTx> + event<TimeoutExpired> = state<Failed>,
 
              state<FinalTxPending> + event<FinalTxCompleted> = state<AwaitingPeerFin>,
              state<FinalTxPending> + event<PeerFinReceived> = state<FinalTxPendingAfterCloseFin>,
-             state<FinalTxPending> + event<ReleaseRequested> = state<Releasable>,
              state<FinalTxPending> + event<ResetOrFailure> = state<Failed>,
              state<FinalTxPending> + event<TimeoutExpired> = state<Failed>,
 
              state<FinalTxPendingAfterPeerFin> + event<FinalTxCompleted> = state<AwaitingPeerFinalAck>,
              state<FinalTxPendingAfterPeerFin> + event<PeerFinReceived> = state<FinalTxPendingAfterPeerFin>,
              state<FinalTxPendingAfterPeerFin> + event<PeerFinalAckReceived> = state<FinalTxPendingPeerFinalAcked>,
-             state<FinalTxPendingAfterPeerFin> + event<ReleaseRequested> = state<Releasable>,
              state<FinalTxPendingAfterPeerFin> + event<ResetOrFailure> = state<Failed>,
              state<FinalTxPendingAfterPeerFin> + event<TimeoutExpired> = state<Failed>,
 
              state<FinalTxPendingAfterCloseFin> + event<FinalTxCompleted> = state<AwaitingCloseAckTx>,
              state<FinalTxPendingAfterCloseFin> + event<PeerFinReceived> = state<FinalTxPendingAfterCloseFin>,
              state<FinalTxPendingAfterCloseFin> + event<CloseAckQueued> = state<FinalTxPendingAfterCloseAckQueued>,
-             state<FinalTxPendingAfterCloseFin> + event<ReleaseRequested> = state<Releasable>,
              state<FinalTxPendingAfterCloseFin> + event<ResetOrFailure> = state<Failed>,
              state<FinalTxPendingAfterCloseFin> + event<TimeoutExpired> = state<Failed>,
 
              state<FinalTxPendingAfterCloseAckQueued> + event<FinalTxCompleted> = state<CloseAckTxPending>,
              state<FinalTxPendingAfterCloseAckQueued> + event<PeerFinReceived> = state<FinalTxPendingAfterCloseAckQueued>,
              state<FinalTxPendingAfterCloseAckQueued> + event<CloseAckQueued> = state<FinalTxPendingAfterCloseAckQueued>,
-             state<FinalTxPendingAfterCloseAckQueued> + event<ReleaseRequested> = state<Releasable>,
              state<FinalTxPendingAfterCloseAckQueued> + event<ResetOrFailure> = state<Failed>,
              state<FinalTxPendingAfterCloseAckQueued> + event<TimeoutExpired> = state<Failed>,
 
              state<FinalTxPendingPeerFinalAcked> + event<FinalTxCompleted> = state<Releasable>,
              state<FinalTxPendingPeerFinalAcked> + event<PeerFinalAckReceived> = state<FinalTxPendingPeerFinalAcked>,
-             state<FinalTxPendingPeerFinalAcked> + event<ReleaseRequested> = state<Releasable>,
              state<FinalTxPendingPeerFinalAcked> + event<ResetOrFailure> = state<Failed>,
              state<FinalTxPendingPeerFinalAcked> + event<TimeoutExpired> = state<Failed>,
 
              state<AwaitingPeerFin> + event<PeerFinReceived> = state<AwaitingCloseAckTx>,
              state<AwaitingPeerFin> + event<FinalTxCompleted> = state<AwaitingPeerFin>,
-             state<AwaitingPeerFin> + event<ReleaseRequested> = state<Releasable>,
              state<AwaitingPeerFin> + event<ResetOrFailure> = state<Failed>,
              state<AwaitingPeerFin> + event<TimeoutExpired> = state<Failed>,
 
              state<AwaitingPeerFinalAck> + event<PeerFinalAckReceived> = state<Releasable>,
              state<AwaitingPeerFinalAck> + event<FinalTxCompleted> = state<AwaitingPeerFinalAck>,
-             state<AwaitingPeerFinalAck> + event<ReleaseRequested> = state<Releasable>,
              state<AwaitingPeerFinalAck> + event<ResetOrFailure> = state<Failed>,
              state<AwaitingPeerFinalAck> + event<TimeoutExpired> = state<Failed>,
 
              state<AwaitingCloseAckTx> + event<CloseAckQueued> = state<CloseAckTxPending>,
              state<AwaitingCloseAckTx> + event<PeerFinReceived> = state<AwaitingCloseAckTx>,
              state<AwaitingCloseAckTx> + event<FinalTxCompleted> = state<AwaitingCloseAckTx>,
-             state<AwaitingCloseAckTx> + event<ReleaseRequested> = state<Releasable>,
              state<AwaitingCloseAckTx> + event<ResetOrFailure> = state<Failed>,
              state<AwaitingCloseAckTx> + event<TimeoutExpired> = state<Failed>,
 
@@ -110,7 +100,6 @@ struct ReleaseMachine {
              state<CloseAckTxPending> + event<CloseAckCompleted> = state<Releasable>,
              state<CloseAckTxPending> + event<PeerFinReceived> = state<CloseAckTxPending>,
              state<CloseAckTxPending> + event<FinalTxCompleted> = state<CloseAckTxPending>,
-             state<CloseAckTxPending> + event<ReleaseRequested> = state<Releasable>,
              state<CloseAckTxPending> + event<ResetOrFailure> = state<Failed>,
              state<CloseAckTxPending> + event<TimeoutExpired> = state<Failed>,
 
@@ -149,13 +138,9 @@ State current_state(const Machine& machine) {
 #ifdef MOONSHOT_KERNEL_ABI
 void log_transition(const Transition& transition) {
     serial::write("tcp-release ");
-    serial::write(state_name(transition.from));
-    serial::write(" --");
     serial::write(event_name(transition.event));
-    serial::write("--> ");
+    serial::write(" -> ");
     serial::write(state_name(transition.to));
-    serial::write(" can_release ");
-    serial::write_hex(transition.can_release ? 1 : 0);
     serial::write(" blocking ");
     serial::write(blocking_reason_name(transition.blocking_reason));
     if (!transition.valid) {

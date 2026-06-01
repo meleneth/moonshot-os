@@ -9,6 +9,11 @@ using tcp_release_lifecycle::State;
 
 } // namespace
 
+// Valid release orderings covered here:
+// - active close: FinalTxQueued, FinalTxCompleted, PeerFinReceived, CloseAckQueued, CloseAckCompleted
+// - active close with early FIN: FinalTxQueued, PeerFinReceived, FinalTxCompleted, CloseAckQueued, CloseAckCompleted
+// - passive close: PeerFinReceived, FinalTxQueued, FinalTxCompleted, PeerFinalAckReceived
+// - forced cleanup: ResetOrFailure or TimeoutExpired moves to Failed, which is releasable for cleanup
 TEST_CASE("TCP release lifecycle waits for final TX, peer FIN, and close ACK completion") {
     tcp_release_lifecycle::Lifecycle lifecycle{};
 
@@ -84,6 +89,19 @@ TEST_CASE("TCP release lifecycle does not release on EventPortFinish before fina
 
     CHECK(tcp_release_lifecycle::on_final_tx_completed(lifecycle).valid);
     CHECK_FALSE(tcp_release_lifecycle::can_release(lifecycle));
+}
+
+TEST_CASE("TCP release lifecycle rejects release request before state is releasable") {
+    tcp_release_lifecycle::Lifecycle lifecycle{};
+
+    REQUIRE(tcp_release_lifecycle::on_final_tx_queued(lifecycle).valid);
+    const tcp_release_lifecycle::Transition release =
+        tcp_release_lifecycle::on_release_requested(lifecycle);
+
+    CHECK_FALSE(release.valid);
+    CHECK(lifecycle.state == State::FinalTxPending);
+    CHECK_FALSE(tcp_release_lifecycle::can_release(lifecycle));
+    CHECK(lifecycle.invalid_transition_count == 1);
 }
 
 TEST_CASE("TCP release lifecycle reset failure and timeout become releasable failures") {
