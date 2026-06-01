@@ -12,6 +12,7 @@ GUEST_GATEWAY="${GUEST_GATEWAY:-10.0.2.2}"
 CURL_TIMEOUT="${CURL_TIMEOUT:-8}"
 CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-2}"
 SMOKE_LISTENER_WAIT="${SMOKE_LISTENER_WAIT:-5}"
+CURL_REPEAT_COUNT="${CURL_REPEAT_COUNT:-20}"
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 QEMU_ACCEL="${QEMU_ACCEL:-}"
 QEMU_STARTUP_GRACE="${QEMU_STARTUP_GRACE:-2}"
@@ -34,7 +35,7 @@ HARNESS_KILL_LOG="$BUILD_DIR/harness.kill.log"
 
 usage() {
     cat <<EOF
-usage: $0 {start|smoke|stop|diagnose}
+usage: $0 {start|smoke|repeat-smoke|stop|diagnose}
 
 Environment:
   HOST_HTTP_PORT=$HOST_HTTP_PORT
@@ -45,6 +46,7 @@ Environment:
   CURL_TIMEOUT=$CURL_TIMEOUT
   CURL_CONNECT_TIMEOUT=$CURL_CONNECT_TIMEOUT
   SMOKE_LISTENER_WAIT=$SMOKE_LISTENER_WAIT
+  CURL_REPEAT_COUNT=$CURL_REPEAT_COUNT
   QEMU_ACCEL=$QEMU_ACCEL
   QEMU_STARTUP_GRACE=$QEMU_STARTUP_GRACE
   MOONSHOT_NET_HTTP_DIR=$BUILD_DIR
@@ -1304,11 +1306,69 @@ smoke() {
     exit "$status"
 }
 
+repeat_smoke() {
+    mkdir -p "$BUILD_DIR"
+    local url="http://127.0.0.1:$HOST_HTTP_PORT/"
+    local pid
+    pid="$(pid_from_file || true)"
+    local qemu_state
+    qemu_state="$(qemu_process_state "${pid:-}")"
+    if [[ -z "${pid:-}" ||
+          "$qemu_state" == "unknown_no_pid" ||
+          "$qemu_state" == "not_running" ||
+          "$qemu_state" == "exited_captured" ]]; then
+        echo "QEMU is not running before repeated smoke probe."
+        print_smoke_snapshot "repeat-qemu-not-running" "${pid:-}"
+        diagnose
+        exit 1
+    fi
+
+    echo "Running repeated HTTP smoke probe: count=$CURL_REPEAT_COUNT url=$url"
+    echo "Waiting up to ${SMOKE_LISTENER_WAIT}s for HOST_HTTP_PORT=$HOST_HTTP_PORT to listen before repeated curls."
+    local listener_status=0
+    wait_for_host_listener "$HOST_HTTP_PORT" "$pid" || listener_status=$?
+    if [[ "$listener_status" -ne 0 ]]; then
+        echo "HOST_HTTP_PORT listener readiness before repeated curls: no"
+        print_smoke_snapshot "repeat-listener-missing" "$pid"
+        print_tail_if_present "serial log" "$SERIAL_LOG" 240
+        diagnose
+        exit 1
+    fi
+    echo "HOST_HTTP_PORT listener readiness before repeated curls: yes"
+
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "curl is not available."
+        diagnose
+        exit 1
+    fi
+
+    local i
+    for ((i = 1; i <= CURL_REPEAT_COUNT; ++i)); do
+        local output="$BUILD_DIR/curl-repeat-$i.out"
+        local http_code
+        echo "repeat curl $i/$CURL_REPEAT_COUNT"
+        http_code="$(curl -sS --fail --max-time "$CURL_TIMEOUT" --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+            -o "$output" -w '%{http_code}' "$url" 2>"$BUILD_DIR/curl-repeat-$i.err")"
+        local status=$?
+        if [[ "$status" -ne 0 || "$http_code" != "200" ]]; then
+            echo "FAIL repeated smoke at curl $i: curl_status=$status http_code=${http_code:-none}"
+            print_tail_if_present "curl stdout/body" "$output" 80
+            print_tail_if_present "curl stderr" "$BUILD_DIR/curl-repeat-$i.err" 80
+            print_tail_if_present "serial log" "$SERIAL_LOG" 260
+            diagnose
+            exit 1
+        fi
+    done
+
+    echo "PASS repeated net-http smoke probe; curls passed: $CURL_REPEAT_COUNT"
+}
+
 cmd="${1:-}"
 case "$cmd" in
     start) start ;;
     supervise) supervise ;;
     smoke) smoke ;;
+    repeat-smoke) repeat_smoke ;;
     stop) stop_all ;;
     diagnose) diagnose ;;
     *) usage; exit 2 ;;

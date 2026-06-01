@@ -7,6 +7,7 @@
 #include "moonshot_abi.hpp"
 #include "panic.hpp"
 #include "serial.hpp"
+#include "stack_observability.hpp"
 #include "virtio_net.hpp"
 
 #include <cstddef>
@@ -126,6 +127,8 @@ moonshot::ServiceStart* map_service_start_frame() {
 extern "C" void kmain() {
     serial::init();
     serial::write("moonshot kernel alive\n");
+    stack_observability::init(arch::x86_64::kernel_stack_base(), arch::x86_64::kernel_stack_size());
+    serial::write("kernel stack guardrail: large virtio/net/TCP stack buffers flagged; largest observed local frame scratch is about 0x800 bytes\n");
 #ifdef MOONSHOT_SML_TEST
     moonshot_sml_smoke_test();
 #endif
@@ -155,6 +158,7 @@ extern "C" void kmain() {
     arch::x86_64::enable_irq(0);
     arch::x86_64::enable_irq(4);
     serial::enable_receive_interrupts();
+    stack_observability::log_report("boot-after-init");
 
     const limine_file* user_module = find_module("initial_web_response.elf");
     if (user_module == nullptr) {

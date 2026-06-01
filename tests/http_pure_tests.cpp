@@ -12,6 +12,7 @@
 #include "metrics.hpp"
 #include "net_dispatch.hpp"
 #include "ring_buffer.hpp"
+#include "stack_observability.hpp"
 #include "tcp_endpoint.hpp"
 #include "tcp_fsm.hpp"
 #include "tcp_segment.hpp"
@@ -3414,4 +3415,40 @@ TEST_CASE("Net dispatch TCP payload send rejects wrong state and oversized paylo
         net_dispatch::net_send_tcp_payload(stack, tcp_endpoint::MAX_TCP_CONNECTIONS, payload, sizeof(payload));
     REQUIRE(wrong_id.action_count == 1);
     CHECK(wrong_id.actions[0].kind == net_dispatch::NetActionKind::Drop);
+}
+
+TEST_CASE("Stack watermark helpers measure untouched low stack bytes") {
+    std::array<uint8_t, 64> stack{};
+    stack_observability::fill_watermark(stack.data(), stack.size());
+
+    CHECK(stack_observability::measure_watermark_free(stack.data(), stack.size()) == stack.size());
+
+    stack[48] = 0x11;
+    CHECK(stack_observability::measure_watermark_free(stack.data(), stack.size()) == 48);
+}
+
+TEST_CASE("Stack report tracks downward-growing current and high-water usage") {
+    constexpr uintptr_t base = 0x1000;
+    constexpr size_t size = 0x100;
+    const stack_observability::StackReport in_range =
+        stack_observability::make_stack_report(base, size, base + 0xc0, 0x20, 0x90);
+
+    CHECK(in_range.current_sp_within_stack);
+    CHECK(in_range.current_used == 0x40);
+    CHECK(in_range.current_free == 0xc0);
+    CHECK(in_range.watermark_used == 0x70);
+    CHECK(in_range.watermark_free == 0x90);
+    CHECK_FALSE(in_range.low_stack);
+
+    const stack_observability::StackReport low =
+        stack_observability::make_stack_report(base, size, base + 0x10, 0x20, 0x08);
+    CHECK(low.current_sp_within_stack);
+    CHECK(low.low_stack);
+
+    const stack_observability::StackReport outside =
+        stack_observability::make_stack_report(base, size, base + size + 0x20, 0x20, 0x80);
+    CHECK_FALSE(outside.current_sp_within_stack);
+    CHECK(outside.current_used == 0);
+    CHECK(outside.current_free == size);
+    CHECK_FALSE(outside.low_stack);
 }

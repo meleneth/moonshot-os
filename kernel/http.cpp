@@ -9,6 +9,8 @@
 #include "mm/paging.hpp"
 #include "progress.hpp"
 #include "serial.hpp"
+#include "stack_observability.hpp"
+#include "task_pump.hpp"
 #include "virtio_net.hpp"
 
 #include <stddef.h>
@@ -57,6 +59,30 @@ bool saw_carriage_return = false;
 uint32_t last_reported_input_dropped = 0;
 size_t line_size = 0;
 char line_buffer[http_ingress::REQUEST_LINE_BUFFER_SIZE]{};
+
+void pump_serial_ingress();
+
+void wait_for_task_event(task_pump::WaitReason reason, bool pump_serial) {
+    const task_pump::TaskId task = task_pump::create_task();
+    if (task == task_pump::INVALID_TASK_ID || !task_pump::wait(task, reason)) {
+        serial::write("task-pump HTTP wait setup failed\n");
+        return;
+    }
+
+    while (!task_pump::runnable(task)) {
+        kernel_progress_once();
+        if (pump_serial) {
+            pump_serial_ingress();
+        }
+        if (!task_pump::runnable(task)) {
+            asm volatile("sti; pause" ::: "memory");
+        }
+    }
+
+    task_pump::Event event{};
+    task_pump::take_event(task, &event);
+    task_pump::finish(task);
+}
 
 const char* ingress_source_name(http::HttpIngressSource source) {
     switch (source) {
@@ -329,6 +355,11 @@ bool submit_complete_request_line(const uint8_t* bytes, uint64_t size, http::Htt
     serial::write(source_name);
     serial::write(" ingress accepted; queued HTTP request event\n");
     metrics::increment(metrics::Counter::HttpIngressAcceptedTotal);
+    task_pump::publish(task_pump::Event{
+        .kind = task_pump::EventKind::HttpRequest,
+        .arg0 = static_cast<uint64_t>(source),
+        .arg1 = validation.trimmed_size,
+    }, task_pump::EventDelivery::Durable);
     return true;
 }
 
@@ -414,21 +445,14 @@ void pump_serial_ingress() {
 void wait_for_queued_request() {
     serial::write("waiting for HTTP request event\n");
     while (!request.valid) {
-        kernel_progress_once();
-        pump_serial_ingress();
-        if (!request.valid) {
-            asm volatile("sti; pause" ::: "memory");
-        }
+        wait_for_task_event(task_pump::WaitReason::HttpRequest, true);
     }
 }
 
 void wait_for_pending_event_finish() {
     serial::write("HTTP response deferred; waiting for event finish completion\n");
     while (event_finish_pending) {
-        kernel_progress_once();
-        if (event_finish_pending) {
-            asm volatile("sti; pause" ::: "memory");
-        }
+        wait_for_task_event(task_pump::WaitReason::EventPortFinish, false);
     }
     serial::write("HTTP deferred event finish observed; resuming wait\n");
 }
@@ -467,18 +491,23 @@ uint64_t handle_event_wait(uint64_t arg0) {
     metrics::increment(metrics::Counter::EventWaitTotal);
     metrics::increment(metrics::Counter::EventsDeliveredTotal);
 
+    stack_observability::log_report("eventport-delivery-before");
     serial::write("EventPort delivered HTTP request event\n");
+    stack_observability::log_report("eventport-delivery-after");
     return moonshot::OK;
 }
 
 uint64_t handle_event_finish(uint64_t event_id) {
+    stack_observability::log_report("eventport-finish-before");
     if (invocation_accepted) {
         log_event_lifecycle_violation("event finish before response finish");
+        stack_observability::log_report("eventport-finish-after");
         return moonshot::ERR_INVALID;
     }
 
     if (!event_finish_pending || event_id != completed_event_id) {
         log_event_lifecycle_violation("event finish for stale or unknown event");
+        stack_observability::log_report("eventport-finish-after");
         return moonshot::ERR_INVALID;
     }
 
@@ -486,16 +515,20 @@ uint64_t handle_event_finish(uint64_t event_id) {
         http_lifecycle::request_event_finish(deferred_response_completion, event_id);
     if (finish_result == http_lifecycle::EventFinishResult::Rejected) {
         log_event_lifecycle_violation("event finish for deferred response already requested");
+        stack_observability::log_report("eventport-finish-after");
         return moonshot::ERR_INVALID;
     }
     if (finish_result == http_lifecycle::EventFinishResult::DeferredUntilTxComplete) {
         serial::write("EventPort finish deferred until HTTP response TX complete\n");
+        stack_observability::log_report("eventport-finish-after");
         return moonshot::OK;
     }
 
     event_finish_pending = false;
     completed_event_id = 0;
     serial::write("EventPort finished HTTP request event\n");
+    task_pump::log_summary();
+    stack_observability::log_report("eventport-finish-after");
     return moonshot::OK;
 }
 
@@ -776,6 +809,7 @@ bool submit_tcp_request_line(const uint8_t* bytes, uint64_t size, size_t connect
 }
 
 void network_response_tx_completed(size_t connection_index) {
+    const uint64_t deferred_event_id = deferred_response_completion.event_id;
     const http_lifecycle::DeferredTxCompleteResult completed =
         http_lifecycle::complete_deferred_response_tx(deferred_response_completion, connection_index);
     if (completed == http_lifecycle::DeferredTxCompleteResult::NoMatch) {
@@ -783,13 +817,26 @@ void network_response_tx_completed(size_t connection_index) {
     }
 
     if (completed == http_lifecycle::DeferredTxCompleteResult::FinishedEvent) {
+        stack_observability::log_report("eventport-finish-before");
         event_finish_pending = false;
         completed_event_id = 0;
+        task_pump::publish(task_pump::Event{
+            .kind = task_pump::EventKind::EventPortFinish,
+            .arg0 = deferred_event_id,
+            .arg1 = connection_index,
+        }, task_pump::EventDelivery::Durable);
         serial::write("HTTP deferred response TX completed; finishing event\n");
         serial::write("EventPort finished HTTP request event\n");
+        task_pump::log_summary();
+        stack_observability::log_report("eventport-finish-after");
         return;
     }
 
+    task_pump::publish(task_pump::Event{
+        .kind = task_pump::EventKind::VirtioTxComplete,
+        .arg0 = connection_index,
+        .arg1 = 0,
+    }, task_pump::EventDelivery::DropIfNoWaiter);
     serial::write("HTTP deferred response TX completed; event awaiting finish\n");
 }
 

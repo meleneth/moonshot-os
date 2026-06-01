@@ -91,7 +91,8 @@ struct InterruptFrame {
 
 alignas(16) uint64_t gdt[7];
 Tss tss{};
-alignas(16) uint8_t kernel_transition_stack[16 * 1024];
+constexpr size_t KERNEL_TRANSITION_STACK_SIZE = 64 * 1024;
+alignas(16) uint8_t kernel_transition_stack[KERNEL_TRANSITION_STACK_SIZE];
 alignas(16) IdtEntry idt[256];
 
 uint64_t make_tss_low(uint64_t base, uint32_t limit) {
@@ -209,6 +210,14 @@ void outw(uint16_t port, uint16_t value) {
 
 void outl(uint16_t port, uint32_t value) {
     asm volatile("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+uint8_t* kernel_stack_base() {
+    return kernel_transition_stack;
+}
+
+size_t kernel_stack_size() {
+    return sizeof(kernel_transition_stack);
 }
 
 void init_cpu_tables() {

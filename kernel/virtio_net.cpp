@@ -10,6 +10,8 @@
 #include "net_dispatch.hpp"
 #include "pci.hpp"
 #include "serial.hpp"
+#include "stack_observability.hpp"
+#include "task_pump.hpp"
 #include "tcp_segment.hpp"
 #include "tcp_tx_lifecycle.hpp"
 
@@ -137,8 +139,10 @@ struct DriverState {
 };
 
 struct RxDebugCounters {
+    uint64_t rx_poll_calls_total;
     uint64_t rx_interrupt_notifications_total;
     uint64_t rx_descriptor_chains_total;
+    uint64_t rx_descriptor_batches_total;
     uint64_t rx_raw_ethernet_frames_total;
     uint64_t rx_completions_total;
     uint64_t rx_bytes_total;
@@ -158,11 +162,24 @@ struct RxDebugCounters {
     uint64_t rx_boundary_drops_total;
 };
 
+struct TcpSlotSnapshot {
+    bool in_use;
+    tcp_lifecycle::SlotState lifecycle;
+    tcp_fsm::TcpConnectionState state;
+    ipv4_route::Ipv4Address local_ip;
+    ipv4_route::Ipv4Address remote_ip;
+    uint16_t local_port;
+    uint16_t remote_port;
+};
+
 DriverState net;
 net_dispatch::NetStack net_stack{};
 net_dispatch::NetDispatchResult rx_dispatch_result{};
 RxDebugCounters rx_debug{};
 bool defer_dispatch_tx = false;
+
+const char* tcp_state_name(tcp_fsm::TcpConnectionState state);
+const char* tcp_action_name(tcp_fsm::TcpActionKind action);
 
 uint64_t align_up(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -547,6 +564,238 @@ void log_ipv4_tcp_readiness(const ethernet::EthernetFrameView& parsed) {
         serial::write(":");
         serial::write_hex(tcp.view.dst_port);
         serial::write("\n");
+    }
+}
+
+bool tcp_tuple_matches_slot(
+    const tcp_endpoint::TcpConnectionSlot& slot,
+    const ipv4_route::Ipv4PacketView& packet,
+    const tcp_fsm::TcpSegmentView& tcp
+) {
+    return slot.in_use &&
+           slot.lifecycle.state != tcp_lifecycle::SlotState::Free &&
+           slot.lifecycle.state != tcp_lifecycle::SlotState::Releasing &&
+           ipv4_route::addr_eq(slot.local_ip, packet.dst) &&
+           ipv4_route::addr_eq(slot.remote_ip, packet.src) &&
+           slot.connection.local_port == tcp.dst_port &&
+           slot.connection.remote_port == tcp.src_port;
+}
+
+size_t find_matching_tcp_slot(
+    const tcp_endpoint::TcpEndpoint& endpoint,
+    const ipv4_route::Ipv4PacketView& packet,
+    const tcp_fsm::TcpSegmentView& tcp
+) {
+    for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        if (tcp_tuple_matches_slot(endpoint.slots[i], packet, tcp)) {
+            return i;
+        }
+    }
+    return static_cast<size_t>(-1);
+}
+
+size_t find_free_tcp_slot(const tcp_endpoint::TcpEndpoint& endpoint) {
+    for (size_t i = 0; i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        const tcp_endpoint::TcpConnectionSlot& slot = endpoint.slots[i];
+        if (!slot.in_use && slot.lifecycle.state == tcp_lifecycle::SlotState::Free) {
+            return i;
+        }
+    }
+    return static_cast<size_t>(-1);
+}
+
+void snapshot_tcp_slots(TcpSlotSnapshot* snapshots, size_t count) {
+    if (snapshots == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < count && i < tcp_endpoint::MAX_TCP_CONNECTIONS; ++i) {
+        const tcp_endpoint::TcpConnectionSlot& slot = net_stack.tcp_endpoint.slots[i];
+        snapshots[i] = TcpSlotSnapshot{
+            .in_use = slot.in_use,
+            .lifecycle = slot.lifecycle.state,
+            .state = slot.connection.state,
+            .local_ip = slot.local_ip,
+            .remote_ip = slot.remote_ip,
+            .local_port = slot.connection.local_port,
+            .remote_port = slot.connection.remote_port,
+        };
+    }
+}
+
+void log_slot_snapshot(const char* label, size_t index, const TcpSlotSnapshot& slot) {
+    serial::write(label);
+    serial::write(" slot ");
+    serial::write_hex(index);
+    serial::write(" in_use ");
+    serial::write_hex(slot.in_use ? 1 : 0);
+    serial::write(" state ");
+    serial::write(tcp_state_name(slot.state));
+    serial::write(" lifecycle ");
+    serial::write(tcp_lifecycle::slot_state_name(slot.lifecycle));
+    serial::write(" local ");
+    log_ipv4_address(slot.local_ip);
+    serial::write(":");
+    serial::write_hex(slot.local_port);
+    serial::write(" remote ");
+    log_ipv4_address(slot.remote_ip);
+    serial::write(":");
+    serial::write_hex(slot.remote_port);
+    serial::write("\n");
+}
+
+bool parse_tcp_probe(
+    const uint8_t* frame,
+    uint32_t len,
+    ipv4_route::Ipv4PacketView* packet,
+    tcp_segment::ParsedSegment* tcp
+) {
+    ethernet::EthernetFrameView eth{};
+    if (ethernet::parse_ethernet_frame(frame, len, &eth) != ethernet::ParseResult::Ok ||
+        eth.ethertype != ethernet::ETHERTYPE_IPV4) {
+        return false;
+    }
+    if (packet == nullptr || tcp == nullptr) {
+        return false;
+    }
+    if (ipv4_route::parse_packet(eth.payload, eth.payload_length, packet) != ipv4_route::ParseResult::Ok ||
+        packet->protocol != ipv4_route::IPV4_PROTOCOL_TCP) {
+        return false;
+    }
+    return tcp_segment::parse_segment(packet->payload, packet->payload_length, tcp) == tcp_segment::ParseResult::Ok;
+}
+
+void log_tcp_dispatch_before(
+    const uint8_t* frame,
+    uint32_t len,
+    TcpSlotSnapshot* before,
+    size_t count
+) {
+    snapshot_tcp_slots(before, count);
+
+    ipv4_route::Ipv4PacketView packet{};
+    tcp_segment::ParsedSegment tcp{};
+    if (!parse_tcp_probe(frame, len, &packet, &tcp)) {
+        return;
+    }
+
+    const size_t existing = find_matching_tcp_slot(net_stack.tcp_endpoint, packet, tcp.view);
+    const size_t free_slot = find_free_tcp_slot(net_stack.tcp_endpoint);
+    serial::write("virtio-net TCP dispatch probe before rx_frame ");
+    serial::write_hex(rx_debug.rx_raw_ethernet_frames_total);
+    serial::write(" src ");
+    log_ipv4_address(packet.src);
+    serial::write(":");
+    serial::write_hex(tcp.view.src_port);
+    serial::write(" dst ");
+    log_ipv4_address(packet.dst);
+    serial::write(":");
+    serial::write_hex(tcp.view.dst_port);
+    serial::write(" flags ");
+    log_tcp_flags(tcp.view.flags);
+    serial::write(" seq ");
+    serial::write_hex(tcp.view.seq.value);
+    serial::write(" ack ");
+    serial::write_hex(tcp.view.ack.value);
+    serial::write(" existing ");
+    if (existing == static_cast<size_t>(-1)) {
+        serial::write("none");
+    } else {
+        serial::write_hex(existing);
+    }
+    serial::write(" free ");
+    if (free_slot == static_cast<size_t>(-1)) {
+        serial::write("none");
+    } else {
+        serial::write_hex(free_slot);
+    }
+    serial::write(" active ");
+    serial::write_hex(tcp_endpoint::tcp_endpoint_active_connection_count(net_stack.tcp_endpoint));
+    serial::write("\n");
+
+    if (existing != static_cast<size_t>(-1) && existing < count) {
+        log_slot_snapshot("virtio-net TCP dispatch before-match", existing, before[existing]);
+    }
+}
+
+void log_tcp_dispatch_after(
+    const uint8_t* frame,
+    uint32_t len,
+    const TcpSlotSnapshot* before,
+    size_t count,
+    const net_dispatch::NetDispatchResult& result
+) {
+    ipv4_route::Ipv4PacketView packet{};
+    tcp_segment::ParsedSegment tcp{};
+    if (!parse_tcp_probe(frame, len, &packet, &tcp)) {
+        return;
+    }
+
+    size_t allocated_slot = static_cast<size_t>(-1);
+    bool no_capacity = false;
+    bool drop_action = false;
+    for (size_t i = 0; i < result.action_count; ++i) {
+        if (result.actions[i].kind == net_dispatch::NetActionKind::TcpConnectionAllocated) {
+            allocated_slot = result.actions[i].connection_index;
+        }
+        if (result.actions[i].kind == net_dispatch::NetActionKind::TcpNoCapacity) {
+            no_capacity = true;
+        }
+        if (result.actions[i].kind == net_dispatch::NetActionKind::Drop) {
+            drop_action = true;
+        }
+    }
+
+    const size_t after_match = find_matching_tcp_slot(net_stack.tcp_endpoint, packet, tcp.view);
+    serial::write("virtio-net TCP dispatch probe after rx_frame ");
+    serial::write_hex(rx_debug.rx_raw_ethernet_frames_total);
+    serial::write(" actions ");
+    serial::write_hex(result.action_count);
+    serial::write(" frames ");
+    serial::write_hex(result.frame_count);
+    serial::write(" rx_drops ");
+    serial::write_hex(result.rx.drops);
+    serial::write(" allocated ");
+    if (allocated_slot == static_cast<size_t>(-1)) {
+        serial::write("none");
+    } else {
+        serial::write_hex(allocated_slot);
+    }
+    serial::write(" after_match ");
+    if (after_match == static_cast<size_t>(-1)) {
+        serial::write("none");
+    } else {
+        serial::write_hex(after_match);
+    }
+    serial::write(" no_capacity ");
+    serial::write_hex(no_capacity ? 1 : 0);
+    serial::write(" drop_action ");
+    serial::write_hex(drop_action ? 1 : 0);
+    if (result.action_count == 0) {
+        serial::write(" reason no-actions");
+    } else if (drop_action) {
+        serial::write(" reason drop-action");
+    } else if (no_capacity) {
+        serial::write(" reason no-capacity");
+    } else {
+        serial::write(" reason delivered");
+    }
+    serial::write("\n");
+
+    if (after_match != static_cast<size_t>(-1) && after_match < count) {
+        if (before != nullptr) {
+            log_slot_snapshot("virtio-net TCP dispatch slot-before", after_match, before[after_match]);
+        }
+        const tcp_endpoint::TcpConnectionSlot& current = net_stack.tcp_endpoint.slots[after_match];
+        const TcpSlotSnapshot after{
+            .in_use = current.in_use,
+            .lifecycle = current.lifecycle.state,
+            .state = current.connection.state,
+            .local_ip = current.local_ip,
+            .remote_ip = current.remote_ip,
+            .local_port = current.connection.local_port,
+            .remote_port = current.connection.remote_port,
+        };
+        log_slot_snapshot("virtio-net TCP dispatch slot-after", after_match, after);
     }
 }
 
@@ -1009,7 +1258,17 @@ bool queue_pending_tx(
     size_t connection_index,
     uint32_t tcp_payload_length
 ) {
-    if (frame == nullptr || frame_size > FRAME_BUFFER_SIZE || pending_tx_queued()) {
+    if (pending_tx_queued()) {
+        serial::write("virtio-net TX deferred lane busy");
+        if (closes_tcp_connection) {
+            serial::write(" final_tcp_conn ");
+            serial::write_hex(connection_index);
+        }
+        serial::write("\n");
+        return false;
+    }
+
+    if (frame == nullptr || frame_size > FRAME_BUFFER_SIZE) {
         const tcp_tx_lifecycle::Transition failed =
             tcp_tx_lifecycle::process(net.pending_tx_lifecycle, tcp_tx_lifecycle::Event::SubmitFailed);
         log_tx_lifecycle_transition("deferred", failed, closes_tcp_connection, connection_index);
@@ -1100,7 +1359,10 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
 
     if (ethertype == ethernet::ETHERTYPE_IPV4) {
         serial::write("virtio-net RX dispatch route ipv4\n");
+        TcpSlotSnapshot before[tcp_endpoint::MAX_TCP_CONNECTIONS]{};
+        log_tcp_dispatch_before(frame, len, before, tcp_endpoint::MAX_TCP_CONNECTIONS);
         net_dispatch::net_receive_ethernet_frame_into(net_stack, frame, len, rx_dispatch_result);
+        log_tcp_dispatch_after(frame, len, before, tcp_endpoint::MAX_TCP_CONNECTIONS, rx_dispatch_result);
         accumulate_rx_boundary(rx_dispatch_result.rx);
         log_rx_boundary_counters("ipv4", rx_dispatch_result.rx);
         serial::write("virtio-net RX dispatch result actions ");
@@ -1127,6 +1389,10 @@ void dispatch_rx_frame(const uint8_t* frame, uint32_t len) {
 
 void poll_tx_complete() {
     VirtQueue& tx = net.tx;
+    const bool has_completions = tx.last_used_idx != tx.used->idx;
+    if (has_completions) {
+        stack_observability::log_report("virtio-tx-complete-before");
+    }
     while (tx.last_used_idx != tx.used->idx) {
         const VirtqUsedElem& used = tx.used->ring[tx.last_used_idx % tx.size];
         serial::write("virtio-net TX complete desc ");
@@ -1134,6 +1400,11 @@ void poll_tx_complete() {
         serial::write(" len ");
         serial::write_hex(used.len);
         serial::write("\n");
+        task_pump::publish(task_pump::Event{
+            .kind = task_pump::EventKind::VirtioTxComplete,
+            .arg0 = used.id,
+            .arg1 = used.len,
+        }, task_pump::EventDelivery::DropIfNoWaiter);
         if (used.id == TX_HEADER_DESC) {
             const bool closes_tcp_connection = net.tx_closes_tcp_connection;
             const bool completes_close_ack = net.tx_completes_close_ack;
@@ -1162,6 +1433,9 @@ void poll_tx_complete() {
             }
         }
         tx.last_used_idx = static_cast<uint16_t>(tx.last_used_idx + 1);
+    }
+    if (has_completions) {
+        stack_observability::log_report("virtio-tx-complete-after");
     }
 }
 
@@ -1512,7 +1786,27 @@ void poll_rx() {
     if (!net.ready) return;
 
     VirtQueue& rx = net.rx;
+    ++rx_debug.rx_poll_calls_total;
+    const uint16_t used_before = rx.used->idx;
+    const uint16_t last_used_before = rx.last_used_idx;
     const uint8_t isr_status = io_read8(VIRTIO_ISR_STATUS);
+    const bool has_rx_activity = isr_status != 0 || rx.last_used_idx != rx.used->idx;
+    if (has_rx_activity) {
+        ++rx_debug.rx_descriptor_batches_total;
+        serial::write("virtio-net ISR entered poll ");
+        serial::write_hex(rx_debug.rx_poll_calls_total);
+        serial::write(" batch ");
+        serial::write_hex(rx_debug.rx_descriptor_batches_total);
+        serial::write(" isr_status ");
+        serial::write_hex(isr_status);
+        serial::write(" rx_used_before ");
+        serial::write_hex(used_before);
+        serial::write(" rx_last_used_before ");
+        serial::write_hex(last_used_before);
+        serial::write("\n");
+        stack_observability::log_report("virtio-rx-before");
+    }
+    uint64_t consumed_this_poll = 0;
     if (isr_status != 0) {
         ++rx_debug.rx_interrupt_notifications_total;
         serial::write("virtio-net RX notification received count ");
@@ -1574,6 +1868,11 @@ void poll_rx() {
                 serial::write("\n");
             }
             metrics::increment(metrics::Counter::VirtioRxFramesTotal);
+            task_pump::publish(task_pump::Event{
+                .kind = task_pump::EventKind::VirtioRx,
+                .arg0 = used.id,
+                .arg1 = used.len - sizeof(VirtioNetHdr),
+            }, task_pump::EventDelivery::DropIfNoWaiter);
             dispatch_rx_frame(buffer + sizeof(VirtioNetHdr), used.len - sizeof(VirtioNetHdr));
             submit_rx_buffer(static_cast<uint16_t>(used.id));
             serial::write("virtio-net RX resubmitted desc ");
@@ -1599,6 +1898,7 @@ void poll_rx() {
             serial::write("virtio-net RX resubmit skipped invalid completion\n");
         }
         rx.last_used_idx = static_cast<uint16_t>(rx.last_used_idx + 1);
+        ++consumed_this_poll;
         serial::write("virtio-net RX last_used advanced ");
         serial::write_hex(rx.last_used_idx);
         serial::write(" used_idx ");
@@ -1612,6 +1912,26 @@ void poll_rx() {
         }
     }
 
+    if (has_rx_activity) {
+        serial::write("virtio-net RX poll complete batch ");
+        serial::write_hex(rx_debug.rx_descriptor_batches_total);
+        serial::write(" isr_status ");
+        serial::write_hex(isr_status);
+        serial::write(" rx_used_before ");
+        serial::write_hex(used_before);
+        serial::write(" rx_last_used_before ");
+        serial::write_hex(last_used_before);
+        serial::write(" rx_used_after ");
+        serial::write_hex(rx.used->idx);
+        serial::write(" rx_last_used_after ");
+        serial::write_hex(rx.last_used_idx);
+        serial::write(" consumed ");
+        serial::write_hex(consumed_this_poll);
+        serial::write(" consumed_total ");
+        serial::write_hex(rx_debug.rx_descriptor_chains_total);
+        serial::write("\n");
+        stack_observability::log_report("virtio-rx-after");
+    }
 }
 
 void net_progress_once() {

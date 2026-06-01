@@ -42,7 +42,7 @@ KERNEL_CXXFLAGS += -DMOONSHOT_SML_TEST
 KERNEL_EXTRA_DEPS += third_party/sml/include/boost/sml.hpp
 endif
 
-.PHONY: all iso run run-net-rx run-net-http smoke-net-http stop-net-http stop-qemu diagnose-net-http probe-net run-metrics run-uefi test clean check-limine
+.PHONY: all iso run run-net-rx run-net-http smoke-net-http smoke-net-http-repeat stop-net-http stop-qemu diagnose-net-http probe-net run-metrics run-uefi test clean check-limine
 
 all: $(ISO)
 
@@ -135,6 +135,10 @@ run-net-http: $(ISO)
 smoke-net-http:
 	@echo "Running Moonshot HTTP smoke probe against HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."
 	scripts/net-http.sh smoke
+
+smoke-net-http-repeat:
+	@echo "Running repeated Moonshot HTTP smoke probe against HOST_HTTP_PORT=$${HOST_HTTP_PORT:-8080}."
+	scripts/net-http.sh repeat-smoke
 
 stop-net-http:
 	@echo "Stopping Moonshot HTTP QEMU harness, if running."

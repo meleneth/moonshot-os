@@ -62,3 +62,19 @@ target_include_directories(moonshot_progress_tests PRIVATE
 target_link_libraries(moonshot_progress_tests PRIVATE Catch2::Catch2WithMain)
 
 catch_discover_tests(moonshot_progress_tests)
+
+add_executable(moonshot_task_pump_tests
+    tests/task_pump_tests.cpp
+    kernel/http_lifecycle.cpp
+    kernel/task_pump.cpp
+)
+
+target_compile_features(moonshot_task_pump_tests PRIVATE cxx_std_20)
+target_compile_options(moonshot_task_pump_tests PRIVATE -Wall -Wextra)
+target_include_directories(moonshot_task_pump_tests PRIVATE
+    kernel
+    shared
+)
+target_link_libraries(moonshot_task_pump_tests PRIVATE Catch2::Catch2WithMain)
+
+catch_discover_tests(moonshot_task_pump_tests)
