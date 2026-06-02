@@ -12,6 +12,39 @@ MOONSHOT_TEST_BAD_KERNEL_ACCESS_CMAKE := OFF
 MOONSHOT_HTTP_LIFECYCLE_TEST_CMAKE := OFF
 MOONSHOT_SML_TEST_CMAKE := OFF
 
+MOONSHOT_CMAKE ?= cmake
+MOONSHOT_FREESTANDING_ENV_PREFIX :=
+MOONSHOT_FREESTANDING_TOOLCHAIN_OPTIONS :=
+
+ifeq ($(wildcard /c/msys64/ucrt64/bin/cmake.exe),/c/msys64/ucrt64/bin/cmake.exe)
+MOONSHOT_CMAKE := /c/msys64/ucrt64/bin/cmake.exe
+endif
+
+ifeq ($(OS),Windows_NT)
+MOONSHOT_CROSS_PREFIX ?= /home/melen/opt/cross
+MOONSHOT_CROSS_BIN := $(MOONSHOT_CROSS_PREFIX)/bin
+MOONSHOT_CROSS_CXX := $(MOONSHOT_CROSS_BIN)/x86_64-elf-g++.exe
+ifneq ($(wildcard $(MOONSHOT_CROSS_CXX)),$(MOONSHOT_CROSS_CXX))
+MOONSHOT_CROSS_CXX := $(MOONSHOT_CROSS_BIN)/x86_64-elf-g++
+endif
+
+ifneq ($(wildcard $(MOONSHOT_CROSS_CXX)),$(MOONSHOT_CROSS_CXX))
+$(warning Moonshot cross compiler not found under $(MOONSHOT_CROSS_BIN); using host defaults)
+else
+FREESTANDING_BUILD := $(BUILD)/cmake-freestanding-cross
+MOONSHOT_FREESTANDING_ENV_PREFIX := PATH="/c/msys64/ucrt64/bin:$(MOONSHOT_CROSS_BIN):$$PATH"
+MOONSHOT_FREESTANDING_TOOLCHAIN_OPTIONS := \
+	-DCMAKE_SYSTEM_NAME=Generic \
+	-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+	-DCMAKE_C_STANDARD_LIBRARIES= \
+	-DCMAKE_CXX_STANDARD_LIBRARIES= \
+	-DCMAKE_CXX_COMPILER=$(MOONSHOT_CROSS_CXX) \
+	-DCMAKE_AR=$(MOONSHOT_CROSS_BIN)/x86_64-elf-ar.exe \
+	-DCMAKE_RANLIB=$(MOONSHOT_CROSS_BIN)/x86_64-elf-ranlib.exe \
+	-DCMAKE_NM=$(MOONSHOT_CROSS_BIN)/x86_64-elf-nm.exe
+endif
+endif
+
 ifeq ($(MOONSHOT_TEST_BAD_KERNEL_ACCESS),1)
 MOONSHOT_TEST_BAD_KERNEL_ACCESS_CMAKE := ON
 endif
@@ -48,8 +81,8 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 freestanding-elves: | $(BUILD)
-	cmake -S . -B $(FREESTANDING_BUILD) $(FREESTANDING_CMAKE_OPTIONS)
-	cmake --build $(FREESTANDING_BUILD) --target kernel_elf hello_elf initial_web_response_elf
+	$(MOONSHOT_FREESTANDING_ENV_PREFIX) $(MOONSHOT_CMAKE) -S . -B $(FREESTANDING_BUILD) $(FREESTANDING_CMAKE_OPTIONS) $(MOONSHOT_FREESTANDING_TOOLCHAIN_OPTIONS)
+	$(MOONSHOT_FREESTANDING_ENV_PREFIX) $(MOONSHOT_CMAKE) --build $(FREESTANDING_BUILD) --target kernel_elf hello_elf initial_web_response_elf
 
 $(BUILD)/kernel.elf $(BUILD)/hello.elf $(BUILD)/initial_web_response.elf: freestanding-elves
 

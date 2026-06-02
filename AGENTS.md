@@ -99,6 +99,29 @@ make clean
 
 The normal QEMU run target uses serial stdio. Most runtime diagnostics appear there.
 
+## MSYS2 Timing And Shell Notes
+
+On Windows/MSYS2 hosts, command runtime can vary more than on Linux due to shell startup, path translation, and first-run configure costs.
+
+Use these rough timings when choosing command timeouts:
+
+- `cmake -S . -B build/cmake-freestanding ...`: usually 5-30s, up to 60s on cold cache.
+- `cmake --build build/cmake-freestanding --target kernel_elf hello_elf initial_web_response_elf`: usually 10-90s.
+- `make` (full ISO path): usually 30-180s, depending on cache state and Limine copy/ISO tooling.
+- `make test`: usually 30-180s after initial Catch2 download; first run can take several minutes.
+
+For agent-driven terminal execution on MSYS2, prefer generous timeout caps:
+
+- configure/build commands: 10-20 minutes (`600000` to `1200000` ms)
+- first-run hosted test setup: 20-30 minutes if CPM downloads are expected
+
+MSYS2 shells may not include CMake on PATH in stripped shell modes. If needed, prepend one of:
+
+- `/c/msys64/ucrt64/bin` (MSYS2 UCRT64 CMake)
+- `/c/Program Files/CMake/bin` (Windows CMake)
+
+If an interactive SSH/passphrase prompt appears during `make` or CMake configure, treat it as an environment credential issue and report it clearly before retrying.
+
 ## External Tooling
 
 This project expects Debian-like host tooling:

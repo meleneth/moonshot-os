@@ -46,48 +46,65 @@ function(moonshot_require_freestanding_toolchain)
         "int moonshot_freestanding_toolchain_check() { return 0; }\n"
     )
 
-    moonshot_check_compiler_accepts_flags(
-        "kernel code model"
+    set(moonshot_required_freestanding_flags
         -mcmodel=kernel
         -fno-pic
         -fno-PIC
         -fno-pie
+        -fno-PIE
+        -ffreestanding
+        -fno-exceptions
+        -fno-rtti
+    )
+
+    moonshot_check_compiler_accepts_flags(
+        "kernel code model"
+        ${moonshot_required_freestanding_flags}
     )
     moonshot_check_compiler_accepts_flags(
         "non-PIC/non-PIE code generation"
         -fno-pic
         -fno-PIC
         -fno-pie
+        -fno-PIE
     )
 endfunction()
 
 function(moonshot_check_compiler_accepts_flags moonshot_description)
     set(moonshot_flags ${ARGN})
     string(MAKE_C_IDENTIFIER "${moonshot_description}" moonshot_check_name)
+    set(moonshot_try_compile_bindir "${CMAKE_BINARY_DIR}/CMakeFiles/moonshot_try_compile_${moonshot_check_name}")
 
-    execute_process(
-        COMMAND
-            "${CMAKE_CXX_COMPILER}"
+    file(REMOVE_RECURSE "${moonshot_try_compile_bindir}")
+
+    try_compile(
+        moonshot_compile_result
+        "${moonshot_try_compile_bindir}"
+        "${CMAKE_BINARY_DIR}/CMakeFiles/moonshot_freestanding_toolchain_check.cpp"
+        CMAKE_FLAGS
+            "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            "-DCMAKE_CXX_COMPILER_TARGET=${CMAKE_CXX_COMPILER_TARGET}"
+            "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
+        COMPILE_DEFINITIONS
             ${moonshot_flags}
-            -x c++
-            -c
-            "${CMAKE_BINARY_DIR}/CMakeFiles/moonshot_freestanding_toolchain_check.cpp"
-            -o
-            "${CMAKE_BINARY_DIR}/CMakeFiles/moonshot_${moonshot_check_name}.o"
-        RESULT_VARIABLE moonshot_compile_result
-        OUTPUT_VARIABLE moonshot_compile_output
-        ERROR_VARIABLE moonshot_compile_error
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_STRIP_TRAILING_WHITESPACE
+        OUTPUT_VARIABLE moonshot_try_compile_output
     )
 
-    if(NOT moonshot_compile_result EQUAL 0)
+    if(NOT moonshot_compile_result)
         string(REPLACE ";" " " moonshot_flags_text "${moonshot_flags}")
+        string(STRIP "${moonshot_try_compile_output}" moonshot_try_compile_output)
+        set(moonshot_toolchain_hint "")
+        if(moonshot_description STREQUAL "kernel code model"
+                AND moonshot_try_compile_output MATCHES "code model kernel does not support PIC mode")
+            set(moonshot_toolchain_hint
+                "\nDetected a forced-PIE host compiler default: this compiler still emits PIC/PIE for -mcmodel=kernel.\nMoonshot freestanding ELFs require a non-PIE-capable x86_64 ELF cross compiler/toolchain."
+            )
+        endif()
         message(FATAL_ERROR
             "Moonshot freestanding ELFs require compiler support for "
             "${moonshot_description} (${moonshot_flags_text}).\n"
-            "${moonshot_compile_output}\n"
-            "${moonshot_compile_error}"
+            "Compiler diagnostics:\n${moonshot_try_compile_output}"
+            "${moonshot_toolchain_hint}"
         )
     endif()
 endfunction()

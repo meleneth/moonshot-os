@@ -14,14 +14,20 @@ if(MOONSHOT_BUILD_FREESTANDING_ELFS)
 
     set(MOONSHOT_FREESTANDING_OUTPUT_DIR "${CMAKE_SOURCE_DIR}/build")
 
-    set(MOONSHOT_FREESTANDING_COMPILE_OPTIONS
-        -ffreestanding
-        -fno-exceptions
-        -fno-rtti
-        -fno-stack-protector
+    set(MOONSHOT_FREESTANDING_REQUIRED_COMPILE_OPTIONS
+        -mcmodel=kernel
         -fno-pic
         -fno-PIC
         -fno-pie
+        -fno-PIE
+        -ffreestanding
+        -fno-exceptions
+        -fno-rtti
+    )
+
+    set(MOONSHOT_FREESTANDING_COMPILE_OPTIONS
+        ${MOONSHOT_FREESTANDING_REQUIRED_COMPILE_OPTIONS}
+        -fno-stack-protector
         -mno-red-zone
         -mno-mmx
         -mno-sse
@@ -53,6 +59,7 @@ if(MOONSHOT_BUILD_FREESTANDING_ELFS)
         kernel/ipv4_route.cpp
         kernel/jump_to_user.cpp
         kernel/main.cpp
+        kernel/memory.cpp
         kernel/metrics.cpp
         kernel/mm/paging.cpp
         kernel/mm/physical_allocator.cpp
@@ -81,10 +88,7 @@ if(MOONSHOT_BUILD_FREESTANDING_ELFS)
 
     add_executable(kernel_elf ${MOONSHOT_KERNEL_SOURCES})
     target_compile_features(kernel_elf PRIVATE cxx_std_20)
-    target_compile_options(kernel_elf PRIVATE
-        ${MOONSHOT_FREESTANDING_COMPILE_OPTIONS}
-        -mcmodel=kernel
-    )
+    target_compile_options(kernel_elf PRIVATE ${MOONSHOT_FREESTANDING_COMPILE_OPTIONS})
     target_compile_definitions(kernel_elf PRIVATE MOONSHOT_KERNEL_ABI)
     if(MOONSHOT_SML_TEST)
         target_compile_definitions(kernel_elf PRIVATE MOONSHOT_SML_TEST)
