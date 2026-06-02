@@ -80,6 +80,49 @@ make -C third_party/limine
 cp third_party/limine/limine.h kernel/limine.h
 ```
 
+## Windows Quickstart (MSYS2)
+
+This repository supports building and running from Windows with MSYS2 using an x86_64-elf cross toolchain.
+
+Expected setup on this repo's current path:
+
+- cross toolchain binaries under `/home/melen/opt/cross/bin` (for example `x86_64-elf-g++.exe`)
+- MSYS2 UCRT64 installed (`/c/msys64/ucrt64/bin`)
+- VirtualBox installed (`/c/Program Files/Oracle/VirtualBox`)
+- Docker Desktop installed for load testing
+
+Build freestanding ELFs:
+
+```bash
+make freestanding-elves
+```
+
+Build ISO and run in VirtualBox (virtio NIC recommended):
+
+```bash
+PATH="/c/Program Files/Oracle/VirtualBox:$PATH" VBOX_NIC_TYPE=virtio make run-virtualbox-net
+```
+
+Smoke check:
+
+```bash
+scripts/virtualbox-net.sh smoke
+```
+
+Simple HTTP stress test (Docker + hey):
+
+```bash
+TOTAL_REQUESTS=5000 CONCURRENCY=50 scripts/stress-http.sh
+```
+
+If the HTTP endpoint becomes unresponsive after heavy load, fully restart the VM and smoke-check again:
+
+```bash
+PATH="/c/Program Files/Oracle/VirtualBox:$PATH" scripts/virtualbox-net.sh stop
+PATH="/c/Program Files/Oracle/VirtualBox:$PATH" VBOX_NIC_TYPE=virtio scripts/virtualbox-net.sh start
+scripts/virtualbox-net.sh smoke
+```
+
 ---
 
 # Build and Run
